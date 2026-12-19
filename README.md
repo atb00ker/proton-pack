@@ -81,3 +81,9 @@ See [docs/env.md](./docs/env.md) for the full reference.
 - [Deploy the container](./docs/deployment-container.md)
 - **Shared conventions** (what flows from the template to other repos, and how): [docs/template/README.md](https://github.com/atb00ker/template-rust-init/blob/main/docs/template/README.md)
 - [Agent instructions](./CLAUDE.md) for local commands, hooks, path rules and the shared DotMCP working agreement
+
+---
+
+## License
+
+[MIT](./LICENSE). Dependencies keep their own licenses. The Proton protocol is implemented from its public description, not copied from Proton's GPL-3.0 clients.

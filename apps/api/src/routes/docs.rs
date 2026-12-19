@@ -88,6 +88,7 @@ mod tests {
         let response = get(app(), "/doc").await;
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.body["info"]["title"], "Proton Pack API");
+        assert_eq!(response.body["info"]["license"]["name"], "MIT");
         assert!(response.body["paths"]["/health"].is_object());
         assert!(response.body["components"]["schemas"]["ErrorResponse"].is_object());
     }
