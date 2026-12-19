@@ -1,0 +1,42 @@
+meta {
+  name: 02-01 Register
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/v1/clients
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+body:json {
+  {
+    "name": "{{clientName}}",
+    "publicKey": "q0Bm0tYQ1z0eAyVnZ3c8v3Yq0Bm0tYQ1z0eAyVnZ3c8="
+  }
+}
+
+script:pre-request {
+  bru.setVar("clientName", `bruno-${Date.now()}`);
+}
+
+script:post-response {
+  bru.setVar("clientToken", res.body.data.token);
+}
+
+assert {
+  res.status: eq 201
+  res.body.data.name: eq {{clientName}}
+  res.body.data.token: isString
+}
+
+docs {
+  **Endpoint:** `POST /v1/clients`
+
+  **This test verifies:** the administrator registers a client and gets its token once.
+}

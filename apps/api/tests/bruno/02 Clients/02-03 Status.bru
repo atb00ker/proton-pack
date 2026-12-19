@@ -1,0 +1,27 @@
+meta {
+  name: 02-03 Status
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/v1/status
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{clientToken}}
+}
+
+assert {
+  res.status: eq 200
+  res.body.data.session: isString
+  res.body.data.servers: isNumber
+}
+
+docs {
+  **Endpoint:** `GET /v1/status`
+
+  **This test verifies:** a client reads the session state with its own token.
+}

@@ -1,8 +1,14 @@
-//! The composition root: reads the configuration, installs the logger, and builds the HTTP app.
+//! The composition root: reads the configuration, installs the logger, wires the Proton adapter
+//! and the state volume into the VPN service, and builds the HTTP app.
+
+use std::path::Path;
+use std::sync::Arc;
 
 use axum::Router;
-use proton_pack_core::BoxError;
+use proton_pack_core::{BoxError, VpnService};
 use proton_pack_logger::LoggerOptions;
+use proton_pack_proton::{ApiConfig, ProtonApi, ProtonProvider, Relogin};
+use proton_pack_state::FileClientStore;
 
 use crate::config::{AppConfig, Env};
 use crate::{AppDependencies, create_app};
@@ -10,6 +16,7 @@ use crate::{AppDependencies, create_app};
 pub struct ApiContext {
     pub config: AppConfig,
     pub app: Router,
+    pub vpn: Arc<VpnService>,
 }
 
 impl ApiContext {
@@ -21,10 +28,49 @@ impl ApiContext {
             level: config.log_level,
         })?;
 
+        let admin_token = match &config.admin_token_file {
+            Some(path) => read_secret(path, "api.admin-token.unreadable")?,
+            None => return Err("api.config.env.invalid PROTONPACK_ADMIN_TOKEN_FILE".into()),
+        };
+        let relogin = match &config.relogin {
+            Some(relogin) => Some(Relogin {
+                username: relogin.username.clone(),
+                password: read_secret(&relogin.password_file, "api.relogin.password.unreadable")?,
+                totp_secret: read_secret(
+                    &relogin.totp_secret_file,
+                    "api.relogin.totp-secret.unreadable",
+                )?,
+            }),
+            None => None,
+        };
+        let provider = ProtonProvider::new(proton_api(&config)?, config.session_file(), relogin)?;
+        let store = FileClientStore::new(config.clients_file());
+        let vpn = Arc::new(VpnService::new(Arc::new(provider), Arc::new(store))?);
+
         let app = create_app(AppDependencies {
             config: config.clone(),
+            vpn: vpn.clone(),
+            admin_token,
         });
 
-        Ok(Self { config, app })
+        Ok(Self { config, app, vpn })
     }
+}
+
+pub fn proton_api(config: &AppConfig) -> Result<ProtonApi, BoxError> {
+    Ok(ProtonApi::new(ApiConfig {
+        base_url: config.proton_api_url.clone(),
+        app_version: config.proton_app_version.clone(),
+        user_agent: config.proton_user_agent.clone(),
+    })?)
+}
+
+/// Reads a secret file, trimming the trailing newline. Fails with `key` and no contents.
+pub fn read_secret(path: &Path, key: &'static str) -> Result<String, BoxError> {
+    let value = std::fs::read_to_string(path).map_err(|_| key)?;
+    let value = value.trim().to_owned();
+    if value.is_empty() {
+        return Err(key.into());
+    }
+    Ok(value)
 }

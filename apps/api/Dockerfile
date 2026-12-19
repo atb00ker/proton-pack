@@ -15,13 +15,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         --target "$target" -p proton-pack-api --bin server \
     && cp "target/$target/release/server" /server \
     && readelf -l -d /server > /server.elf \
-    && ! grep -Eq 'INTERP|NEEDED' /server.elf
+    && ! grep -Eq 'INTERP|NEEDED' /server.elf \
+    && mkdir -p /state
 
 FROM scratch
 COPY --from=build --chmod=0555 /server /server
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+# Owned by the runtime user so a new named volume mounted here starts writable.
+COPY --from=build --chown=10001:10001 --chmod=0700 /state /var/lib/proton-pack
 
 USER 10001:10001
-ENV HOST=0.0.0.0 PORT=3000
+ENV HOST=0.0.0.0 PORT=3000 STATE_DIR=/var/lib/proton-pack
+VOLUME /var/lib/proton-pack
 EXPOSE 3000
 ENTRYPOINT ["/server"]

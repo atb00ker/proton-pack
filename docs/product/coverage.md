@@ -4,10 +4,10 @@ Maps each item in [requirements.md](./requirements.md) to an issue, behavior tha
 
 | Requirement | Covered by | State |
 | --- | --- | --- |
-| One `protonvpn` container with the router API and the tunnel, each toggled by an environment variable | [#9](https://github.com/atb00ker/proton-pack/issues/9) (router API), [#5](https://github.com/atb00ker/proton-pack/issues/5) (tunnel) | Planned |
-| Credentials and preferences supplied at start; unattended 2FA limits identified | [#4](https://github.com/atb00ker/proton-pack/issues/4) research (findings posted), [#9](https://github.com/atb00ker/proton-pack/issues/9) (interactive first login, optional TOTP secret) | Research done, build planned |
-| No account material in output or the image | [#9](https://github.com/atb00ker/proton-pack/issues/9), [#5](https://github.com/atb00ker/proton-pack/issues/5) | Planned |
-| Fastest server without a country; chosen country with a clear failure | [#9](https://github.com/atb00ker/proton-pack/issues/9) (`/v1/peer`), [#5](https://github.com/atb00ker/proton-pack/issues/5) | Planned |
+| One `protonvpn` container with the router API and the tunnel, each toggled by an environment variable | [#9](https://github.com/atb00ker/proton-pack/issues/9) (router API), [#5](https://github.com/atb00ker/proton-pack/issues/5) (tunnel) | Router API built, tunnel planned |
+| Credentials and preferences supplied at start; unattended 2FA limits identified | [#4](https://github.com/atb00ker/proton-pack/issues/4) research (findings posted), [#9](https://github.com/atb00ker/proton-pack/issues/9) (interactive first login, optional TOTP secret) | Built: interactive `server login`, optional TOTP secret file |
+| No account material in output or the image | [#9](https://github.com/atb00ker/proton-pack/issues/9), [#5](https://github.com/atb00ker/proton-pack/issues/5) | Router API built: secrets read from files, tokens hashed, state files `0600`; tunnel planned |
+| Fastest server without a country; chosen country with a clear failure | [#9](https://github.com/atb00ker/proton-pack/issues/9) (`/v1/peer`), [#5](https://github.com/atb00ker/proton-pack/issues/5) | Router API built, tunnel planned |
 | Change country after startup without redoing setup | [#5](https://github.com/atb00ker/proton-pack/issues/5) (container), [#7](https://github.com/atb00ker/proton-pack/issues/7) (router) | Planned |
 | Connection state: container running vs VPN connected vs country change outcome | [#5](https://github.com/atb00ker/proton-pack/issues/5) | Planned |
 | Only the container and containers joining its network use the VPN; host unchanged | [#5](https://github.com/atb00ker/proton-pack/issues/5) | Planned |

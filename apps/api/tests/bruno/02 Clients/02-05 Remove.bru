@@ -1,0 +1,25 @@
+meta {
+  name: 02-05 Remove
+  type: http
+  seq: 6
+}
+
+delete {
+  url: {{baseUrl}}/v1/clients/{{clientName}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+assert {
+  res.status: eq 204
+}
+
+docs {
+  **Endpoint:** `DELETE /v1/clients/{name}`
+
+  **This test verifies:** the administrator removes a client.
+}

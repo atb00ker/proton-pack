@@ -6,7 +6,12 @@
 pub mod envelopes;
 pub mod error;
 pub mod health;
+pub mod vpn;
 
 pub use crate::envelopes::{DetailsResponse, ListResponse};
 pub use crate::error::ErrorResponse;
 pub use crate::health::{HealthResponse, RootResponse};
+pub use crate::vpn::{
+    CountryResponse, PeerQuery, PeerResponse, RegisterClientRequest, RegisteredClient,
+    StatusResponse,
+};

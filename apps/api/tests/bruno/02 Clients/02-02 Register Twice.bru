@@ -1,0 +1,33 @@
+meta {
+  name: 02-02 Register Twice
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/v1/clients
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+body:json {
+  {
+    "name": "{{clientName}}",
+    "publicKey": "q0Bm0tYQ1z0eAyVnZ3c8v3Yq0Bm0tYQ1z0eAyVnZ3c8="
+  }
+}
+
+assert {
+  res.status: eq 422
+  res.body.code: eq CLIENT_EXISTS
+}
+
+docs {
+  **Endpoint:** `POST /v1/clients`
+
+  **This test verifies:** a name or key that is already registered is refused.
+}

@@ -34,6 +34,8 @@ update-latest:
 
 setup: install
 	cp -n apps/api/.env.sample apps/api/.env.local 2>/dev/null || true
+	mkdir -p -m 0700 .state
+	test -s .state/admin-token || (umask 077 && od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > .state/admin-token)
 
 dev:
 	bash scripts/dev-api.sh

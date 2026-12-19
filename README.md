@@ -60,6 +60,8 @@ After `make update` or `make update-latest`, run `make check` to catch breaking 
 | `packages/middleware` | `proton-pack-middleware` | Security headers, error handler, request id, request logger |
 | `packages/logger` | `proton-pack-logger` | tracing subscriber (readable locally, JSON elsewhere) |
 | `packages/contracts` | `proton-pack-contracts` | API DTOs and OpenAPI schemas |
+| `packages/proton` | `proton-pack-proton` | Proton API client: SRP sign-in, second factor, session refresh, server list, certificates (implements `VpnProvider`) |
+| `packages/state` | `proton-pack-state` | Private files in the state directory (implements `ClientStore`) |
 
 ---
 
@@ -86,4 +88,4 @@ See [docs/env.md](./docs/env.md) for the full reference.
 
 ## License
 
-[MIT](./LICENSE). Dependencies keep their own licenses. The Proton protocol is implemented from its public description, not copied from Proton's GPL-3.0 clients.
+[MIT](./LICENSE). Dependencies keep their own licenses. The Proton protocol is implemented from its public description, not copied from Proton's GPL-3.0 clients. The SRP client is ported from Proton's MIT-licensed go-srp; see [THIRD-PARTY.md](./THIRD-PARTY.md).

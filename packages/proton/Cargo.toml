@@ -1,0 +1,33 @@
+[package]
+name = "proton-pack-proton"
+description = "Proton API adapter: SRP sign-in, session refresh, server list, WireGuard certificates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bcrypt = { workspace = true }
+curve25519-dalek = { workspace = true }
+data-encoding = { workspace = true }
+getrandom = { workspace = true }
+hmac = { workspace = true }
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
+pgp = { workspace = true }
+proton-pack-core = { workspace = true }
+proton-pack-state = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

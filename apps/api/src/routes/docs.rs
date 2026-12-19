@@ -7,8 +7,9 @@ use axum::response::Html;
 use axum::routing::get;
 use axum::{Json, Router};
 use proton_pack_contracts::ErrorResponse;
-use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiDocument;
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
 
 use crate::config::AppState;
 
@@ -19,10 +20,30 @@ use crate::config::AppState;
         version = "0.0.0",
         description = "Proton Pack HTTP API."
     ),
-    tags((name = "health", description = "Liveness checks")),
-    components(schemas(ErrorResponse))
+    tags(
+        (name = "health", description = "Liveness checks"),
+        (name = "clients", description = "Register and remove clients with the administrator token"),
+        (name = "peers", description = "Peers, countries and status for a registered client")
+    ),
+    components(schemas(ErrorResponse)),
+    modifiers(&BearerTokens)
 )]
 pub struct ApiDoc;
+
+/// The administrator token and the per-client tokens are both bearer tokens.
+struct BearerTokens;
+
+impl Modify for BearerTokens {
+    fn modify(&self, openapi: &mut OpenApiDocument) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        for name in ["admin", "client"] {
+            components.add_security_scheme(
+                name,
+                SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+            );
+        }
+    }
+}
 
 /// Swagger UI loads its assets from a CDN, pinned by Subresource Integrity; only the spec is served
 /// by the API. `validatorUrl: null` keeps the page from sending the spec address to

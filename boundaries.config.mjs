@@ -49,5 +49,44 @@ export default {
       from: "proton-pack-logger",
       to: ["proton-pack-api", "proton-pack-contracts", "proton-pack-middleware", "axum"],
     },
+    {
+      name: "proton-adapter",
+      severity: "error",
+      comment:
+        "packages/proton implements a core port; no apps, contracts, middleware, logger, or HTTP server crates",
+      from: "proton-pack-proton",
+      to: [
+        "proton-pack-api",
+        "proton-pack-contracts",
+        "proton-pack-logger",
+        "proton-pack-middleware",
+        "axum",
+        "utoipa",
+      ],
+    },
+    {
+      name: "state-adapter",
+      severity: "error",
+      comment:
+        "packages/state implements a core port with plain files; no apps, other adapters, or HTTP crates",
+      from: "proton-pack-state",
+      to: [
+        "proton-pack-api",
+        "proton-pack-contracts",
+        "proton-pack-logger",
+        "proton-pack-middleware",
+        "proton-pack-proton",
+        "axum",
+        "reqwest",
+        "utoipa",
+      ],
+    },
+    {
+      name: "core-no-outbound",
+      severity: "error",
+      comment: "packages/core reaches Proton and files only through its ports",
+      from: "proton-pack-core",
+      to: ["proton-pack-proton", "proton-pack-state", "reqwest", "pgp", "bcrypt"],
+    },
   ],
 };

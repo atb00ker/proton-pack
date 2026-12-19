@@ -1,0 +1,68 @@
+//! Router API (`/v1`): client registration, peers, countries and status.
+
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+
+/// `POST /v1/clients` body.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterClientRequest {
+    /// 1 to 32 lowercase letters, digits or hyphens.
+    pub name: String,
+    /// The client's WireGuard public key, base64. The private key stays on the client.
+    pub public_key: String,
+}
+
+/// `POST /v1/clients` result. The token is shown once; only its hash is stored.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredClient {
+    pub name: String,
+    pub token: String,
+}
+
+/// `GET /v1/peer` query.
+#[derive(Clone, Debug, Default, Deserialize, Eq, IntoParams, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct PeerQuery {
+    /// ISO 3166-1 alpha-2 country code; the best server anywhere when left out.
+    pub country: Option<String>,
+    /// Server name to move away from, for rotation (for example `CH#12`).
+    pub avoid: Option<String>,
+}
+
+/// `GET /v1/peer`: what the client writes into its WireGuard peer.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerResponse {
+    pub server_name: String,
+    pub country: String,
+    /// `ip:port`
+    pub endpoint: String,
+    pub server_public_key: String,
+    /// The client's tunnel address (`10.2.0.2/32`).
+    pub address: String,
+    pub dns: String,
+}
+
+/// `GET /v1/countries` item.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CountryResponse {
+    pub code: String,
+    pub servers: u64,
+}
+
+/// `GET /v1/status`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusResponse {
+    /// `active`, `expired` or `logged-out`.
+    pub session: String,
+    pub servers: u64,
+    /// Unix seconds of the last server list refresh.
+    pub refreshed_at: Option<i64>,
+    /// Unix seconds when this client's certificate expires.
+    pub certificate_expires_at: Option<i64>,
+}

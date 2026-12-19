@@ -1,17 +1,21 @@
-//! HTTP server.
+//! The `protonvpn` container entry point: `server` runs the router API, `server login` signs in
+//! to Proton interactively.
 
 use std::process::ExitCode;
 
 use proton_pack_api::helpers::bootstrap::ApiContext;
+use proton_pack_api::helpers::{login, tasks};
 use proton_pack_core::BoxError;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<ExitCode, BoxError> {
-    if std::env::args_os().len() > 1 {
-        return Err("usage: server".into());
+    let mut args = std::env::args_os().skip(1);
+    match (args.next(), args.next()) {
+        (None, None) => Ok(run().await),
+        (Some(command), None) if command == "login" => Ok(login::run().await),
+        _ => Err("usage: server [login]".into()),
     }
-    Ok(run().await)
 }
 
 async fn run() -> ExitCode {
@@ -39,7 +43,7 @@ async fn run() -> ExitCode {
 }
 
 async fn serve(context: ApiContext) -> Result<(), BoxError> {
-    let ApiContext { config, app } = context;
+    let ApiContext { config, app, vpn } = context;
     let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
     tracing::info!(
         host = config.host,
@@ -48,10 +52,12 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
         "api.server.listening"
     );
 
+    let maintenance = tokio::spawn(tasks::maintain(vpn, config.refresh_interval));
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())
         .await?;
 
+    maintenance.abort();
     tracing::info!("api.server.stopped");
     Ok(())
 }
