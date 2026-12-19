@@ -7,7 +7,7 @@ classify() (
     push|pull_request) ;;
     *) return 1 ;;
   esac
-  [[ "$2" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
   git merge-base --is-ancestor "$2" HEAD 2>/dev/null || return 1
 
   paths=$(mktemp) || return 1

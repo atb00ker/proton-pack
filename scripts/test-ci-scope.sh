@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
-script="$(cd "$(dirname "$0")" && pwd)/ci-scope.sh"
+here="$(cd "$(dirname "$0")" && pwd)"
+script="$here/ci-scope.sh"
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 cd "$fixture"
-git init -q
+git init -q "--object-format=${OBJECT_FORMAT:-sha1}"
 git config user.name 'Scope test'
 git config user.email 'scope@example.test'
 git config commit.gpgsign false
@@ -54,3 +55,8 @@ expect push "$(git rev-parse HEAD^)" 'true false true'
 touch unknown
 commit
 expect push "$(git rev-parse HEAD^)" "$full"
+
+# The repository uses SHA-256 object ids; run the same cases there once.
+if [[ -z "${OBJECT_FORMAT:-}" ]]; then
+  OBJECT_FORMAT=sha256 bash "$here/test-ci-scope.sh"
+fi
