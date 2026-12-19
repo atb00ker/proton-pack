@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use proton_pack_core::{Environment, LogLevel};
+use proton_pack_wireguard::Network;
 
 use crate::config::{Env, EnvError, EnvParser};
 
@@ -15,6 +16,18 @@ pub struct ReloginConfig {
     pub totp_secret_file: PathBuf,
 }
 
+/// The container's own tunnel, which other containers join with `network_mode: service:`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TunnelConfig {
+    /// ISO country code, upper case; `None` for the best server anywhere.
+    pub country: Option<String>,
+    /// Networks that keep reaching the container directly instead of through the tunnel.
+    pub local_networks: Vec<Network>,
+}
+
+/// Private networks: the LAN that reaches the published API, and Docker's own networks.
+const LOCAL_NETWORKS: &str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppConfig {
     pub environment: Environment,
@@ -23,6 +36,8 @@ pub struct AppConfig {
     pub log_level: LogLevel,
     /// Serve the router API.
     pub server: bool,
+    /// Run the container's own tunnel.
+    pub tunnel: Option<TunnelConfig>,
     pub state_dir: PathBuf,
     pub admin_token_file: Option<PathBuf>,
     pub proton_api_url: String,
@@ -42,6 +57,7 @@ impl AppConfig {
         let port = parser.parse_or::<u16>("PORT", 3000);
         let log_level = parser.parse_or("LOG_LEVEL", LogLevel::Info);
         let server = parser.parse_or("PROTONPACK_SERVER", true);
+        let tunnel = tunnel(&mut parser);
         let state_dir = parser
             .optional("STATE_DIR")
             .map_or_else(|| PathBuf::from("/var/lib/proton-pack"), PathBuf::from);
@@ -66,14 +82,15 @@ impl AppConfig {
         if refresh_minutes == 0 {
             parser.reject("REFRESH_MINUTES");
         }
-        if server && admin_token_file.is_none() {
+        let enabled = server || tunnel.is_some();
+        if enabled && admin_token_file.is_none() {
             parser.reject("PROTONPACK_ADMIN_TOKEN_FILE");
         }
         parser.finish("api.config.env.invalid")?;
-        if !server {
+        if !enabled {
             return Err(EnvError {
                 key: "api.config.nothing-to-run",
-                fields: vec!["PROTONPACK_SERVER"],
+                fields: vec!["PROTONPACK_SERVER", "PROTONPACK_TUNNEL"],
             });
         }
 
@@ -83,6 +100,7 @@ impl AppConfig {
             port,
             log_level,
             server,
+            tunnel,
             state_dir,
             admin_token_file,
             proton_api_url,
@@ -100,6 +118,39 @@ impl AppConfig {
     pub fn clients_file(&self) -> PathBuf {
         self.state_dir.join("clients.json")
     }
+
+    pub fn tunnel_file(&self) -> PathBuf {
+        self.state_dir.join("tunnel.json")
+    }
+}
+
+/// `PROTONPACK_TUNNEL` with its country and local networks; `None` while the tunnel is off.
+fn tunnel(parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
+    let enabled = parser.parse_or("PROTONPACK_TUNNEL", false);
+    let country = parser.optional("PROTONPACK_COUNTRY");
+    let networks = parser
+        .optional("PROTONPACK_LOCAL_NETWORKS")
+        .unwrap_or_else(|| LOCAL_NETWORKS.to_owned());
+    let country = country.map(|code| code.trim().to_ascii_uppercase());
+    if country
+        .as_ref()
+        .is_some_and(|code| code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase()))
+    {
+        parser.reject("PROTONPACK_COUNTRY");
+    }
+    let local_networks: Option<Vec<Network>> = networks
+        .split(',')
+        .filter(|network| !network.trim().is_empty())
+        .map(Network::parse)
+        .collect();
+    let Some(local_networks) = local_networks else {
+        parser.reject("PROTONPACK_LOCAL_NETWORKS");
+        return None;
+    };
+    enabled.then_some(TunnelConfig {
+        country,
+        local_networks,
+    })
 }
 
 /// All three of `PROTON_USERNAME`, `PROTON_PASSWORD_FILE` and `PROTON_TOTP_SECRET_FILE`, or none.
@@ -158,6 +209,48 @@ mod tests {
         );
         assert_eq!(config.refresh_interval, Duration::from_secs(900));
         assert_eq!(config.relogin, None);
+        assert_eq!(config.tunnel, None);
+    }
+
+    #[test]
+    fn reads_the_tunnel_settings() {
+        let config = AppConfig::parse(&env(&[
+            ("PROTONPACK_SERVER", "false"),
+            ("PROTONPACK_TUNNEL", "true"),
+            ("PROTONPACK_COUNTRY", "ch"),
+        ]))
+        .expect("tunnel only");
+        assert!(!config.server);
+        let tunnel = config.tunnel.expect("tunnel");
+        assert_eq!(tunnel.country.as_deref(), Some("CH"));
+        assert_eq!(tunnel.local_networks.len(), 3);
+
+        let config = AppConfig::parse(&env(&[
+            ("PROTONPACK_TUNNEL", "true"),
+            ("PROTONPACK_LOCAL_NETWORKS", "192.168.1.0/24"),
+        ]))
+        .expect("both");
+        assert!(config.server);
+        let tunnel = config.tunnel.expect("tunnel");
+        assert_eq!(tunnel.country, None);
+        assert_eq!(
+            tunnel.local_networks,
+            [Network::parse("192.168.1.0/24").expect("network")]
+        );
+    }
+
+    #[test]
+    fn rejects_bad_tunnel_settings() {
+        let error = AppConfig::parse(&env(&[
+            ("PROTONPACK_TUNNEL", "true"),
+            ("PROTONPACK_COUNTRY", "Switzerland"),
+            ("PROTONPACK_LOCAL_NETWORKS", "192.168.1.1/24"),
+        ]))
+        .expect_err("invalid");
+        assert_eq!(
+            error.fields,
+            vec!["PROTONPACK_COUNTRY", "PROTONPACK_LOCAL_NETWORKS"]
+        );
     }
 
     #[test]
@@ -185,7 +278,7 @@ mod tests {
         let error = AppConfig::parse(&env(&[("PROTONPACK_SERVER", "false")])).expect_err("off");
         assert_eq!(
             error.to_string(),
-            "api.config.nothing-to-run PROTONPACK_SERVER"
+            "api.config.nothing-to-run PROTONPACK_SERVER, PROTONPACK_TUNNEL"
         );
     }
 

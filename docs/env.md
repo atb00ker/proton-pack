@@ -15,13 +15,13 @@ Invalid or missing variables stop the process with a dotted key and every offend
 | `PORT` | No | `3000` | HTTP port |
 | `LOG_LEVEL` | No | `info` | `debug`, `info`, `warn`, or `error` |
 
-## Router API
+## Router API and Session
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `PROTONPACK_SERVER` | No | `true` | Serve the router API. Turning everything off stops the process with `api.config.nothing-to-run` |
+| `PROTONPACK_SERVER` | No | `true` | Serve the router API (`/v1/clients`, `/v1/peer`, `/v1/countries`, `/v1/status`) |
 | `STATE_DIR` | No | `/var/lib/proton-pack` | Writable directory for `session.json` and `clients.json` (mode `0600`); a volume in containers |
-| `PROTONPACK_ADMIN_TOKEN_FILE` | With the server | none | File holding the administrator token that registers and removes clients |
+| `PROTONPACK_ADMIN_TOKEN_FILE` | Yes | none | File holding the administrator token that registers and removes clients |
 | `REFRESH_MINUTES` | No | `15` | How often the server list is reloaded and certificates that expire within 30 days are renewed |
 | `PROTON_API_URL` | No | `https://vpn-api.proton.me` | Proton API base URL |
 | `PROTON_APP_VERSION` | No | `linux-vpn-gui@6.3.0+x86-64` | `x-pm-appversion` sent to Proton |
@@ -30,8 +30,20 @@ Invalid or missing variables stop the process with a dotted key and every offend
 | `PROTON_PASSWORD_FILE` | No | none | File holding the account password |
 | `PROTON_TOTP_SECRET_FILE` | No | none | File holding the base32 TOTP secret of the account's authenticator |
 
+## Tunnel
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `PROTONPACK_TUNNEL` | No | `false` | Run the container's own WireGuard tunnel; containers that join its network go out through Proton |
+| `PROTONPACK_COUNTRY` | No | none | Two-letter country code at startup; the best server anywhere when unset. `PUT /v1/tunnel` changes it until the next restart |
+| `PROTONPACK_LOCAL_NETWORKS` | No | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | IPv4 networks that keep reaching the container directly, so the LAN can still call the published API; everything else goes through the tunnel |
+
+Turning both `PROTONPACK_SERVER` and `PROTONPACK_TUNNEL` off stops the process with `api.config.nothing-to-run`. The Proton session runs whenever either is on. The tunnel keeps its key pair in `tunnel.json` in `STATE_DIR` (mode `0600`).
+
+## Proton Sign-In
+
 Set all three `PROTON_*` sign-in variables or none. Without them, an expired session waits for `server login`. They put the account password and second factor on the host, so prefer the interactive login unless the session keeps expiring.
 
 The Proton API is unofficial. The client identity defaults to the official Linux client's strings; change `PROTON_APP_VERSION` and `PROTON_USER_AGENT` when Proton refuses an old version.
 
-`/`, `/health`, `/doc` and `/ui` are public. `/v1/*` needs a bearer token: the administrator token for `/v1/clients`, a client token for the rest.
+`/`, `/health`, `/health/ready`, `/doc` and `/ui` are public. `/v1/*` needs a bearer token: the administrator token for `/v1/clients` and `/v1/tunnel`, a client token for the rest. Only the parts that are on are served and documented.

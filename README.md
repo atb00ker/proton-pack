@@ -61,7 +61,8 @@ After `make update` or `make update-latest`, run `make check` to catch breaking 
 | `packages/logger` | `proton-pack-logger` | tracing subscriber (readable locally, JSON elsewhere) |
 | `packages/contracts` | `proton-pack-contracts` | API DTOs and OpenAPI schemas |
 | `packages/proton` | `proton-pack-proton` | Proton API client: SRP sign-in, second factor, session refresh, server list, certificates (implements `VpnProvider`) |
-| `packages/state` | `proton-pack-state` | Private files in the state directory (implements `ClientStore`) |
+| `packages/state` | `proton-pack-state` | Private files in the state directory (implements `ClientStore` and `TunnelKeyStore`) |
+| `packages/wireguard` | `proton-pack-wireguard` | The container's WireGuard interface and routes over netlink (implements `TunnelDriver`) |
 
 ---
 

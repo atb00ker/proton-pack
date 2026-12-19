@@ -1,6 +1,6 @@
 [package]
 name = "proton-pack-state"
-description = "Files in the state volume: private writes and the registered client list."
+description = "Files in the state volume: private writes, the registered client list and the tunnel key."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

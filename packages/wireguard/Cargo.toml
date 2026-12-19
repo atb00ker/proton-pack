@@ -1,0 +1,18 @@
+[package]
+name = "proton-pack-wireguard"
+description = "The container's WireGuard interface and routes on the Linux kernel (implements TunnelDriver)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+defguard_wireguard_rs = { workspace = true }
+netlink-packet-core = { workspace = true }
+netlink-packet-route = { workspace = true }
+netlink-sys = { workspace = true }
+proton-pack-core = { workspace = true }
+
+[lints]
+workspace = true

@@ -155,6 +155,7 @@ jobs:
             -v proton-pack-ci:/var/lib/proton-pack proton-pack-api:ci
           for _ in $(seq 1 25); do curl -sf http://127.0.0.1:3000/health && break; sleep 0.2; done
           curl -sf http://127.0.0.1:3000/health
+          docker exec api /server health
           curl -sf -X POST http://127.0.0.1:3000/v1/clients \
             -H 'Authorization: Bearer ci-admin-token' -H 'Content-Type: application/json' \
             -d '{"name":"ci","publicKey":"q0Bm0tYQ1z0eAyVnZ3c8v3Yq0Bm0tYQ1z0eAyVnZ3c8="}' >/dev/null

@@ -21,9 +21,10 @@ use crate::config::AppState;
         description = "Proton Pack HTTP API."
     ),
     tags(
-        (name = "health", description = "Liveness checks"),
+        (name = "health", description = "Liveness and readiness checks"),
         (name = "clients", description = "Register and remove clients with the administrator token"),
-        (name = "peers", description = "Peers, countries and status for a registered client")
+        (name = "peers", description = "Peers, countries and status for a registered client"),
+        (name = "tunnel", description = "The container's own tunnel, with the administrator token")
     ),
     components(schemas(ErrorResponse)),
     modifiers(&BearerTokens)

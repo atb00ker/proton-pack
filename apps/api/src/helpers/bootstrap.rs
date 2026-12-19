@@ -1,14 +1,15 @@
-//! The composition root: reads the configuration, installs the logger, wires the Proton adapter
-//! and the state volume into the VPN service, and builds the HTTP app.
+//! The composition root: reads the configuration, installs the logger, wires the Proton adapter,
+//! the state volume and the WireGuard interface into the services, and builds the HTTP app.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use axum::Router;
-use proton_pack_core::{BoxError, VpnService};
+use proton_pack_core::{BoxError, TunnelService, VpnService};
 use proton_pack_logger::LoggerOptions;
 use proton_pack_proton::{ApiConfig, ProtonApi, ProtonProvider, Relogin};
-use proton_pack_state::FileClientStore;
+use proton_pack_state::{FileClientStore, FileTunnelKeyStore};
+use proton_pack_wireguard::KernelTunnel;
 
 use crate::config::{AppConfig, Env};
 use crate::{AppDependencies, create_app};
@@ -17,7 +18,11 @@ pub struct ApiContext {
     pub config: AppConfig,
     pub app: Router,
     pub vpn: Arc<VpnService>,
+    pub tunnel: Option<Arc<TunnelService>>,
 }
+
+/// The interface the tunnel creates inside the container.
+const TUNNEL_INTERFACE: &str = "proton0";
 
 impl ApiContext {
     /// Builds the context from the process environment.
@@ -47,13 +52,32 @@ impl ApiContext {
         let store = FileClientStore::new(config.clients_file());
         let vpn = Arc::new(VpnService::new(Arc::new(provider), Arc::new(store))?);
 
+        let tunnel = match &config.tunnel {
+            Some(settings) => Some(Arc::new(TunnelService::new(
+                vpn.clone(),
+                Arc::new(KernelTunnel::new(
+                    TUNNEL_INTERFACE,
+                    settings.local_networks.clone(),
+                )),
+                Arc::new(FileTunnelKeyStore::new(config.tunnel_file())),
+                settings.country.as_deref(),
+            )?)),
+            None => None,
+        };
+
         let app = create_app(AppDependencies {
             config: config.clone(),
             vpn: vpn.clone(),
+            tunnel: tunnel.clone(),
             admin_token,
         });
 
-        Ok(Self { config, app, vpn })
+        Ok(Self {
+            config,
+            app,
+            vpn,
+            tunnel,
+        })
     }
 }
 

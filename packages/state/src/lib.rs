@@ -5,7 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use proton_pack_core::{Client, ClientStore, DomainError, DomainResult};
+use proton_pack_core::{Client, ClientStore, DomainError, DomainResult, TunnelKey, TunnelKeyStore};
 use serde::{Deserialize, Serialize};
 
 /// Writes `bytes` to `path` with mode `0600` (parent directory `0700`) through a temporary file
@@ -86,6 +86,54 @@ impl ClientStore for FileClientStore {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredKey {
+    private_key: String,
+    public_key: String,
+    certificate_expires_at: Option<i64>,
+}
+
+/// The tunnel's key pair as JSON in one file.
+pub struct FileTunnelKeyStore {
+    path: PathBuf,
+}
+
+impl FileTunnelKeyStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl TunnelKeyStore for FileTunnelKeyStore {
+    fn load(&self) -> DomainResult<Option<TunnelKey>> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(DomainError::internal("state.tunnel.read.failed", error)),
+        };
+        let stored: StoredKey = serde_json::from_slice(&bytes)
+            .map_err(|error| DomainError::internal("state.tunnel.parse.failed", error))?;
+        Ok(Some(TunnelKey {
+            private_key: stored.private_key,
+            public_key: stored.public_key,
+            certificate_expires_at: stored.certificate_expires_at,
+        }))
+    }
+
+    fn save(&self, key: &TunnelKey) -> DomainResult<()> {
+        let stored = StoredKey {
+            private_key: key.private_key.clone(),
+            public_key: key.public_key.clone(),
+            certificate_expires_at: key.certificate_expires_at,
+        };
+        let bytes = serde_json::to_vec_pretty(&stored)
+            .map_err(|error| DomainError::internal("state.tunnel.encode.failed", error))?;
+        write_private(&self.path, &bytes)
+            .map_err(|error| DomainError::internal("state.tunnel.write.failed", error))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -106,6 +154,26 @@ mod tests {
         store.save(std::slice::from_ref(&client)).expect("saved");
         assert_eq!(store.load().expect("loaded"), vec![client]);
         let mode = fs::metadata(dir.join("clients.json"))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn stores_the_tunnel_key_privately() {
+        let dir = std::env::temp_dir().join(format!("proton-pack-tunnel-{}", std::process::id()));
+        let store = FileTunnelKeyStore::new(dir.join("tunnel.json"));
+        assert_eq!(store.load().expect("empty"), None);
+        let key = TunnelKey {
+            private_key: "private".to_owned(),
+            public_key: "public".to_owned(),
+            certificate_expires_at: None,
+        };
+        store.save(&key).expect("saved");
+        assert_eq!(store.load().expect("loaded"), Some(key));
+        let mode = fs::metadata(dir.join("tunnel.json"))
             .expect("metadata")
             .permissions()
             .mode();

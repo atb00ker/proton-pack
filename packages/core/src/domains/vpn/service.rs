@@ -94,12 +94,30 @@ impl VpnService {
         avoid: Option<&str>,
         now: i64,
     ) -> DomainResult<Peer> {
+        self.ensure_certificate(&client.name, now).await?;
+        self.pick(country, avoid, now).await
+    }
+
+    /// The best server in `country` (or anywhere), avoiding `avoid`; loads the server list on
+    /// first use.
+    pub async fn pick(
+        &self,
+        country: Option<&str>,
+        avoid: Option<&str>,
+        now: i64,
+    ) -> DomainResult<Peer> {
         self.require_session()?;
         if !self.has_snapshot() {
             self.refresh(now).await?;
         }
-        self.ensure_certificate(&client.name, now).await?;
         self.read_snapshot(|catalog| catalog.pick(country, avoid))
+    }
+
+    /// Registers a certificate for a key that is not a registered client (the container's own
+    /// tunnel) and returns its expiry.
+    pub async fn certify(&self, public_key: &str, device_name: &str) -> DomainResult<i64> {
+        self.require_session()?;
+        self.provider.certify(public_key, device_name).await
     }
 
     pub fn countries(&self) -> DomainResult<Vec<Country>> {
@@ -145,6 +163,7 @@ impl VpnService {
     }
 
     async fn ensure_certificate(&self, name: &str, now: i64) -> DomainResult<()> {
+        self.require_session()?;
         let Some(client) = self
             .clients
             .lock()
@@ -203,9 +222,13 @@ impl VpnService {
 }
 
 fn needs_certificate(client: &Client, now: i64) -> bool {
-    client
-        .certificate_expires_at
-        .is_none_or(|expires_at| expires_at - now < CERTIFICATE_RENEWAL_SECONDS)
+    certificate_due(client.certificate_expires_at, now)
+}
+
+/// True when a key has no certificate yet or its certificate expires within
+/// [`CERTIFICATE_RENEWAL_SECONDS`].
+pub fn certificate_due(expires_at: Option<i64>, now: i64) -> bool {
+    expires_at.is_none_or(|expires_at| expires_at - now < CERTIFICATE_RENEWAL_SECONDS)
 }
 
 #[cfg(test)]
