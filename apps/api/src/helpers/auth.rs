@@ -27,7 +27,10 @@ impl From<Unauthorized> for HttpError {
     fn from(_: Unauthorized) -> Self {
         Self::Status {
             status: StatusCode::UNAUTHORIZED,
-            body: ErrorResponse::new("A valid bearer token is required.", "UNAUTHORIZED"),
+            body: Box::new(ErrorResponse::new(
+                "A valid bearer token is required.",
+                "UNAUTHORIZED",
+            )),
         }
     }
 }
