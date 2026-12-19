@@ -1,0 +1,24 @@
+[package]
+name = "proton-pack-middleware"
+description = "HTTP cross-cutting concerns: security headers, error handler, request id, request logger."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+proton-pack-contracts = { workspace = true }
+proton-pack-core = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+serde_json = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

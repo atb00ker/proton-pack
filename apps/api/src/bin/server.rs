@@ -1,0 +1,84 @@
+//! HTTP server.
+
+use std::process::ExitCode;
+
+use proton_pack_api::helpers::bootstrap::ApiContext;
+use proton_pack_core::BoxError;
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() -> Result<ExitCode, BoxError> {
+    if std::env::args_os().len() > 1 {
+        return Err("usage: server".into());
+    }
+    Ok(run().await)
+}
+
+async fn run() -> ExitCode {
+    let context = match ApiContext::create() {
+        Ok(context) => context,
+        Err(error) => {
+            #[expect(
+                clippy::print_stderr,
+                reason = "the logger is not installed yet, so stderr is the only output"
+            )]
+            {
+                eprintln!("api.server.start.failed {error}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match serve(context).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(error = %error, "api.server.failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(context: ApiContext) -> Result<(), BoxError> {
+    let ApiContext { config, app } = context;
+    let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
+    tracing::info!(
+        host = config.host,
+        port = config.port,
+        environment = %config.environment,
+        "api.server.listening"
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+
+    tracing::info!("api.server.stopped");
+    Ok(())
+}
+
+/// Resolves on Ctrl+C or SIGTERM so in-flight requests can finish.
+async fn shutdown() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "api.server.signal.unavailable");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = interrupt => tracing::info!(signal = "SIGINT", "api.server.shutdown"),
+        () = terminate => tracing::info!(signal = "SIGTERM", "api.server.shutdown"),
+    }
+}
