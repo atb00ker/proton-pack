@@ -1,0 +1,57 @@
+---
+name: architecture
+description: DDD layer boundaries and dependency direction for this workspace. Use when adding crates or packages, wiring dependencies across layers, reviewing architecture, or unsure where code belongs (core vs contracts vs middleware vs apps).
+paths:
+  - "packages/**"
+  - "apps/**"
+---
+
+# Architecture
+
+## When to Use
+
+- Adding or moving code between crates
+- Reviewing dependency direction or boundaries
+- Unsure whether logic belongs in core, contracts, middleware, or an app
+
+Dependencies point inward: adapters depend on the domain, never the reverse. See [docs/adr/001-domain-driven-design.md](../../../docs/adr/001-domain-driven-design.md).
+
+## Layers
+
+| Crate / package | Contains | Must NOT depend on |
+| --- | --- | --- |
+| `packages/core` (`proton-pack-core`) | Entities, services, ports, `DomainError`, shared types | `axum`, `utoipa`, `tower*`, `hyper`, contracts, middleware, logger, apps |
+| `packages/contracts` (`proton-pack-contracts`) | Request/response DTOs, OpenAPI schemas | core, apps, middleware, `axum` |
+| `packages/middleware` (`proton-pack-middleware`) | Security headers, error handler, request id, request logger, `JsonBody` | apps |
+| `packages/logger` (`proton-pack-logger`) | tracing subscriber setup | apps, contracts, middleware, `axum` |
+| `apps/api` (`proton-pack-api`) | Composition root, env parsing, OpenAPI routes, entrypoint | (may use every crate above) |
+
+Adapters that talk to the outside world (the Proton API, WireGuard, files in the state volume) get their own crate under `packages/` that implements a core port, and are wired in the composition root.
+
+`boundaries.config.mjs` encodes these rules; `make boundaries` checks them against `cargo metadata`. Read each rule's `comment` when unsure.
+
+## Logging Port
+
+Every crate logs through the `tracing` macros (the facade); only `proton-pack-logger` installs a subscriber. Core may use `tracing` but never `tracing-subscriber` or the logger crate.
+
+## Error Handling
+
+```rust
+// BAD: build an HTTP response in a handler for a domain failure
+return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+
+// GOOD: fail in the service; HttpError maps DomainError to status + body
+return Err(DomainError::not_found("Widget", id.to_string()));
+```
+
+Infrastructure failures use `DomainError::internal("<dotted.key>", error)` and become `500` with a generic message. HTTP envelopes: `/api-response-patterns`. Log keys: `structured-logging` rule.
+
+## Composition Root
+
+`apps/api/src/helpers/bootstrap.rs` (`ApiContext::create`) parses config, installs the logger, and calls `create_app`. Services and adapters are built there or in `create_app`, stored in `AppState`, and read by handlers via `State<AppState>`. Route handlers never construct adapters.
+
+## Verification
+
+```bash
+make boundaries
+```

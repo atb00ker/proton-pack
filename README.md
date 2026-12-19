@@ -1,3 +1,81 @@
 # Proton Pack
 
-ProtonVPN for a Linux Docker container and very small OpenWrt routers. See the [issues](https://github.com/atb00ker/proton-pack/issues) for the plan.
+Proton Pack brings ProtonVPN connectivity to places where the official client is unavailable or awkward: a Linux Docker container and a very small OpenWrt router. One `protonvpn` container on an always-on x86-64 host holds the Proton session, hands WireGuard peers to routers over the LAN and can run its own tunnel for containers that join its network. The router package only needs WireGuard and a small shell script.
+
+The repository follows the [RustInit](https://github.com/atb00ker/template-rust-init) conventions: a Rust (axum) API on a clean, domain-driven structure. It has no web app and no database. The roadmap lives in the [GitHub issues](https://github.com/atb00ker/proton-pack/issues).
+
+---
+
+## Prerequisites
+
+- Rust stable (see `rust-toolchain.toml`; rustup installs it on first build)
+- Node.js 22 (see `.nvmrc`) and pnpm 10 for Biome, markdownlint, Bruno and the boundaries check
+- Docker to build the container
+- Make (optional, recommended)
+- Optional: [`watchexec`](https://github.com/watchexec/watchexec) (`cargo install --locked watchexec-cli`) to restart the API on change
+
+---
+
+## Quick Start
+
+```bash
+make setup          # install dependencies, copy apps/api/.env.local
+make dev            # API on :3000
+```
+
+The OpenAPI document is at <http://localhost:3000/doc> and Swagger UI at <http://localhost:3000/ui>.
+
+---
+
+## Make Commands
+
+| Command | Description |
+| --- | --- |
+| `make install` | Install pnpm and Cargo dependencies |
+| `make update` | Update dependencies within semver ranges |
+| `make update-latest` | Update pnpm dependencies to latest stable; bump Cargo versions in `Cargo.toml` by hand |
+| `make setup` | Install and copy the API env file |
+| `make dev` | Run the API |
+| `make test` | Rust unit tests |
+| `make test-bruno` | Bruno API tests |
+| `make lint` | rustfmt, Clippy, Rust import paths, Biome, markdownlint |
+| `make format` | Auto-fix lint and format |
+| `make type-check` | `cargo check` across the workspace |
+| `make boundaries` | Enforce crate dependency rules |
+| `make check` | format + lint + type-check + test + boundaries |
+| `make ci` | Same checks without writes |
+| `make build` | Release API binary |
+| `make clean` | Wipe build output and dependencies |
+
+After `make update` or `make update-latest`, run `make check` to catch breaking changes.
+
+---
+
+## Package Map
+
+| Path | Package | Responsibility |
+| --- | --- | --- |
+| `apps/api` | `proton-pack-api` | axum HTTP server, composition root, env parsing, OpenAPI routes |
+| `packages/core` | `proton-pack-core` | Domain entities, services, ports, shared errors and types |
+| `packages/middleware` | `proton-pack-middleware` | Security headers, error handler, request id, request logger |
+| `packages/logger` | `proton-pack-logger` | tracing subscriber (readable locally, JSON elsewhere) |
+| `packages/contracts` | `proton-pack-contracts` | API DTOs and OpenAPI schemas |
+
+---
+
+## Environment Variables
+
+See [docs/env.md](./docs/env.md) for the full reference.
+
+---
+
+## Documentation
+
+- **Architecture**: [docs/adr/001-domain-driven-design.md](./docs/adr/001-domain-driven-design.md) (layering, dependency rules, adding a domain end to end)
+- **Rust backend stack**: [docs/adr/003-rust-backend-stack.md](./docs/adr/003-rust-backend-stack.md)
+- **Contracts**: [docs/adr/004-contracts.md](./docs/adr/004-contracts.md)
+- **Environment variables**: [docs/env.md](./docs/env.md)
+- **OpenAPI / Swagger**: [docs/openapi.md](./docs/openapi.md)
+- [Deploy the container](./docs/deployment-container.md)
+- **Shared conventions** (what flows from the template to other repos, and how): [docs/template/README.md](https://github.com/atb00ker/template-rust-init/blob/main/docs/template/README.md)
+- [Agent instructions](./CLAUDE.md) for local commands, hooks, path rules and the shared DotMCP working agreement
