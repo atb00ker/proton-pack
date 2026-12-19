@@ -186,7 +186,8 @@ mod tests {
     use proton_pack_core::SessionState;
     use serde_json::json;
 
-    use crate::helpers::testing::{ADMIN_TOKEN, KEY, app, app_with, call};
+    use crate::helpers::auth::CHALLENGE;
+    use crate::helpers::testing::{ADMIN_TOKEN, KEY, app, app_with, call, send};
 
     async fn register(app: axum::Router) -> String {
         let body = json!({ "name": "router", "publicKey": KEY });
@@ -259,6 +260,42 @@ mod tests {
         let token = register(app.clone()).await;
         let response = call(app, "DELETE", "/v1/clients/router", Some(&token), None).await;
         assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn accepts_the_token_as_a_basic_password_after_a_challenge() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let app = app();
+        let token = register(app.clone()).await;
+        let response = call(app.clone(), "GET", "/v1/peer", None, None).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers["www-authenticate"], CHALLENGE);
+
+        let request = Request::builder()
+            .uri("/v1/peer?country=DE")
+            .header(
+                "authorization",
+                format!("Basic {}", STANDARD.encode(format!("router:{token}"))),
+            )
+            .body(Body::empty())
+            .expect("request");
+        let response = send(app.clone(), request).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.body["data"]["serverName"], "DE#1");
+
+        let request = Request::builder()
+            .uri("/v1/peer")
+            .header(
+                "authorization",
+                format!("Basic {}", STANDARD.encode("router:wrong")),
+            )
+            .body(Body::empty())
+            .expect("request");
+        assert_eq!(send(app, request).await.status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

@@ -56,6 +56,7 @@ After `make update` or `make update-latest`, run `make check` to catch breaking 
 | Path | Package | Responsibility |
 | --- | --- | --- |
 | `apps/api` | `proton-pack-api` | axum HTTP server, composition root, env parsing, OpenAPI routes |
+| `apps/openwrt` | `proton-pack` (OpenWrt) | Router package: keeps a WireGuard interface on a server the API hands out ([README](./apps/openwrt/README.md)) |
 | `packages/core` | `proton-pack-core` | Domain entities, services, ports, shared errors and types |
 | `packages/middleware` | `proton-pack-middleware` | Security headers, error handler, request id, request logger |
 | `packages/logger` | `proton-pack-logger` | tracing subscriber (readable locally, JSON elsewhere) |

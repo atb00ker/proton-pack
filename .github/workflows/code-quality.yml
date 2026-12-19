@@ -24,6 +24,7 @@ jobs:
       rust: ${{ steps.scope.outputs.rust }}
       lint: ${{ steps.scope.outputs.lint }}
       image: ${{ steps.scope.outputs.image }}
+      openwrt: ${{ steps.scope.outputs.openwrt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -161,3 +162,23 @@ jobs:
             -d '{"name":"ci","publicKey":"q0Bm0tYQ1z0eAyVnZ3c8v3Yq0Bm0tYQ1z0eAyVnZ3c8="}' >/dev/null
           docker rm -f api
           docker volume rm proton-pack-ci
+
+  # The OpenWrt script runs under a POSIX shell against fake router tools; no SDK needed.
+  openwrt:
+    name: OpenWrt
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.openwrt == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require a successful scope check
+        if: needs.scope.result != 'success'
+        run: exit 1
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check and test the router script
+        run: make test-openwrt

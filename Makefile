@@ -1,4 +1,4 @@
-.PHONY: help install update update-latest setup dev test test-bruno lint format type-check boundaries check ci build clean
+.PHONY: help install update update-latest setup dev test test-bruno test-openwrt lint format type-check boundaries check ci build clean
 
 .DEFAULT_GOAL := help
 
@@ -11,6 +11,7 @@ help:
 	@echo "  dev            Run the API (:3000), restarting on change when watchexec is installed"
 	@echo "  test           Rust unit tests"
 	@echo "  test-bruno     Bruno API tests (starts the API if needed)"
+	@echo "  test-openwrt   shellcheck and tests of the OpenWrt script (needs shellcheck, jq)"
 	@echo "  lint           rustfmt, clippy, Rust import paths, Biome, markdownlint"
 	@echo "  format         Auto-fix formatting and lint"
 	@echo "  type-check     cargo check across the workspace"
@@ -45,6 +46,12 @@ test:
 
 test-bruno:
 	bash scripts/test-bruno.sh
+
+test-openwrt:
+	shellcheck -s sh apps/openwrt/files/proton-pack apps/openwrt/files/proton-pack.defaults apps/openwrt/tests/bin/*
+	shellcheck -s sh -e SC2034,SC2317 apps/openwrt/files/proton-pack.init
+	shellcheck apps/openwrt/tests/run.sh
+	bash apps/openwrt/tests/run.sh
 
 lint:
 	cargo fmt --all --check

@@ -1,0 +1,200 @@
+#!/bin/sh
+# proton-pack: keeps an OpenWrt WireGuard interface pointed at a Proton server that the
+# protonvpn container (the broker) hands out. The router holds only its own WireGuard key and a
+# client token; it never signs in to Proton. See README.md.
+#
+# Exit codes: 0 done, 1 usage or setup, 2 token refused, 3 unknown country, 4 broker cannot
+# hand out a server, 5 broker unreachable.
+
+STALE=180     # seconds without a handshake before moving to another server
+FIRST=30      # seconds a new server gets for its first handshake
+INTERVAL=60   # seconds between checks in `watch`
+PEER=protonpack_server
+
+setting() { uci -q get "proton-pack.main.$1"; }
+remember() { uci -q -P /var/state set "proton-pack.main.$1=$2"; }
+recall() { uci -q -P /var/state get "proton-pack.main.$1"; }
+
+say() {
+	logger -t proton-pack "$*"
+	echo "$*" >&2
+}
+
+iface() {
+	name=$(setting interface)
+	echo "${name:-proton}"
+}
+
+# GET <path> from the broker; the body goes to stdout. The token travels as the Basic password
+# because uclient-fetch cannot set headers. Fails with the exit codes above.
+fetch() {
+	broker=$(setting broker)
+	token=$(setting token)
+	if [ -z "$broker" ] || [ -z "$token" ]; then
+		say "Set proton-pack.main.broker and proton-pack.main.token first."
+		return 1
+	fi
+	errors=$(mktemp)
+	if body=$(uclient-fetch -q -T 15 -O - --user router --password "$token" "$broker$1" 2>"$errors"); then
+		rm -f "$errors"
+		echo "$body"
+		return 0
+	fi
+	status=$(sed -n 's/.*HTTP error \([0-9][0-9]*\).*/\1/p' "$errors" | head -n 1)
+	rm -f "$errors"
+	case "$status" in
+		401 | 403) return 2 ;;
+		422) return 4 ;;
+		'') return 5 ;;
+		*) return 4 ;;
+	esac
+}
+
+field() { jsonfilter -s "$1" -e "$2" 2>/dev/null; }
+
+encode() { echo "$1" | sed 's/%/%25/g; s/#/%23/g; s/ /%20/g; s/&/%26/g'; }
+
+# Explains a failed fetch for <country>; returns the same code.
+explain() {
+	code=$1
+	case "$code" in
+		2) say "The broker refused this router's token. Register the router again (README.md)." ;;
+		4)
+			if [ -n "$2" ] && countries=$(fetch /v1/countries) &&
+				! field "$countries" '@.items[*].code' | grep -qx "$2"; then
+				say "No Proton servers are available in country $2."
+				return 3
+			fi
+			say "The broker cannot hand out a server right now; check its /v1/status (Proton session)."
+			;;
+		5) say "Cannot reach the broker at $(setting broker); the current server stays." ;;
+	esac
+	return "$code"
+}
+
+# connect <country or empty> <server to avoid or empty>
+connect() {
+	query=""
+	[ -n "$1" ] && query="country=$1"
+	[ -n "$2" ] && query="${query:+$query&}avoid=$(encode "$2")"
+	body=$(fetch "/v1/peer${query:+?$query}") || {
+		explain $? "$1"
+		return
+	}
+	server=$(field "$body" '@.data.serverName')
+	endpoint=$(field "$body" '@.data.endpoint')
+	key=$(field "$body" '@.data.serverPublicKey')
+	if [ -z "$server" ] || [ -z "$key" ] || [ -z "${endpoint%:*}" ]; then
+		say "The broker answered without a usable peer."
+		return 4
+	fi
+
+	interface=$(iface)
+	uci -q delete "network.$PEER"
+	uci set "network.$PEER=wireguard_$interface"
+	uci set "network.$PEER.description=$server"
+	uci set "network.$PEER.public_key=$key"
+	uci set "network.$PEER.endpoint_host=${endpoint%:*}"
+	uci set "network.$PEER.endpoint_port=${endpoint##*:}"
+	uci set "network.$PEER.persistent_keepalive=25"
+	uci set "network.$PEER.route_allowed_ips=1"
+	uci add_list "network.$PEER.allowed_ips=0.0.0.0/0"
+	uci commit network
+	ifup "$interface"
+
+	remember server "$server"
+	remember connected_at "$(date +%s)"
+	say "Connected to $server ($(field "$body" '@.data.country'))."
+}
+
+handshake() {
+	wg show "$(iface)" latest-handshakes 2>/dev/null | awk '{ print $2; exit }'
+}
+
+# One round of `watch`: connect when nothing was chosen since boot, move on when handshakes
+# stopped, rotate when due. A broker that cannot be reached leaves the current server in place.
+check() {
+	[ "$(setting enabled)" = 1 ] || return 0
+	country=$(setting country)
+	server=$(recall server)
+	now=$(date +%s)
+	if [ -z "$server" ]; then
+		# After a reboot the last server is still configured; keep it while it answers.
+		server=$(uci -q get "network.$PEER.description")
+		if [ -z "$server" ]; then
+			connect "$country" ""
+			return
+		fi
+		remember server "$server"
+		remember connected_at "$now"
+	fi
+	since=$(recall connected_at)
+	last=$(handshake)
+	last=${last:-0}
+	rotate=$(setting rotate_hours)
+	rotate=${rotate:-0}
+	if [ "$last" -eq 0 ] && [ $((now - since)) -ge "$FIRST" ]; then
+		say "No handshake with $server; moving to another server."
+	elif [ "$last" -gt 0 ] && [ $((now - last)) -ge "$STALE" ]; then
+		say "$server stopped answering; moving to another server."
+	elif [ "$rotate" -gt 0 ] && [ $((now - since)) -ge $((rotate * 3600)) ]; then
+		say "Rotating away from $server."
+	else
+		return 0
+	fi
+	connect "$country" "$server"
+}
+
+status() {
+	interface=$(iface)
+	server=$(recall server)
+	last=$(handshake)
+	last=${last:-0}
+	now=$(date +%s)
+	if [ -z "$server" ]; then
+		state=connecting
+	elif [ "$last" -gt 0 ] && [ $((now - last)) -lt "$STALE" ]; then
+		state=up
+	else
+		state=down
+	fi
+	country=$(setting country)
+	echo "state: $state"
+	echo "country: ${country:-any}"
+	echo "server: ${server:-none}"
+	[ "$last" -gt 0 ] && echo "last handshake: $((now - last)) seconds ago"
+	wg show "$interface" transfer 2>/dev/null | awk '{ print "received: " $2 " bytes"; print "sent: " $3 " bytes"; exit }'
+	[ "$state" = up ]
+}
+
+case "$1" in
+	key)
+		uci -q get "network.$(iface).private_key" | wg pubkey
+		;;
+	connect)
+		connect "$(setting country)" "$(recall server)"
+		;;
+	country)
+		[ -n "$2" ] || {
+			echo "usage: proton-pack country <code|any>" >&2
+			exit 1
+		}
+		code=$(echo "$2" | tr '[:lower:]' '[:upper:]')
+		[ "$code" = ANY ] && code=""
+		connect "$code" "" || exit
+		uci set "proton-pack.main.country=$code"
+		uci commit proton-pack
+		;;
+	check) check ;;
+	status) status ;;
+	watch)
+		while :; do
+			check
+			sleep "$INTERVAL"
+		done
+		;;
+	*)
+		echo "usage: proton-pack key | connect | country <code|any> | status | check | watch" >&2
+		exit 1
+		;;
+esac

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Runs files/proton-pack under a POSIX shell against fake uci, wg, uclient-fetch and jsonfilter
+# (tests/bin). Needs jq. Usage: bash apps/openwrt/tests/run.sh
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+script="$here/../files/proton-pack"
+export PATH="$here/bin:$PATH"
+FAKE=$(mktemp -d)
+export FAKE
+trap 'rm -rf -- "$FAKE"' EXIT
+failures=0
+
+fail() {
+	echo "FAIL: $*" >&2
+	failures=$((failures + 1))
+}
+
+reset() {
+	rm -rf "${FAKE:?}"/*
+	mkdir -p "$FAKE/answers"
+	echo "router-token" >"$FAKE/token"
+	echo 1000 >"$FAKE/now"
+	cat >"$FAKE/uci" <<'CONFIG'
+proton-pack.main.enabled=1
+proton-pack.main.broker=http://192.0.2.10:3000
+proton-pack.main.token=router-token
+proton-pack.main.interface=proton
+network.proton.private_key=private
+CONFIG
+}
+
+answer() {
+	local file
+	file="$FAKE/answers/$(echo "$1" | tr '/?&=%' '_____')"
+	printf '%s\n%s\n' "$2" "${3:-}" >"$file"
+}
+
+peer() {
+	printf '{"data":{"serverName":"%s","country":"%s","endpoint":"%s:51820","serverPublicKey":"key-%s","address":"10.2.0.2/32","dns":"10.2.0.1"}}' "$1" "$2" "$3" "$1"
+}
+
+run() {
+	set +e
+	output=$(sh "$script" "$@" 2>&1)
+	code=$?
+	set -e
+}
+
+get() { PATH="$here/bin:$PATH" uci -q get "$1" || true; }
+
+requests() { cat "$FAKE/requests" 2>/dev/null || true; }
+
+expect_eq() {
+	[ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"
+}
+
+# Connects to the best server when nothing was chosen.
+reset
+answer /v1/peer 200 "$(peer 'NL#3' NL 198.51.100.3)"
+run check
+expect_eq "$code" 0 "first check exit"
+expect_eq "$(get network.protonpack_server.endpoint_host)" 198.51.100.3 "endpoint host"
+expect_eq "$(get network.protonpack_server.endpoint_port)" 51820 "endpoint port"
+expect_eq "$(get network.protonpack_server.public_key)" key-NL#3 "server key"
+expect_eq "$(get network.protonpack_server)" wireguard_proton "peer section"
+expect_eq "$(get proton-pack.main.server)" 'NL#3' "remembered server"
+grep -q "ifup proton" "$FAKE/log" || fail "interface not brought up"
+
+# A fresh handshake leaves the server alone.
+echo 1100 >"$FAKE/now"
+echo 1090 >"$FAKE/handshake"
+: >"$FAKE/requests"
+run check
+expect_eq "$(requests)" "" "requests while fresh"
+
+# Stale handshakes move away from the current server.
+echo 1400 >"$FAKE/now"
+answer '/v1/peer?avoid=NL%233' 200 "$(peer 'NL#4' NL 198.51.100.4)"
+run check
+expect_eq "$(requests)" '/v1/peer?avoid=NL%233' "stale request"
+expect_eq "$(get network.protonpack_server.endpoint_host)" 198.51.100.4 "moved endpoint"
+
+# A broker that cannot be reached keeps the current server.
+touch "$FAKE/down"
+echo 2000 >"$FAKE/now"
+run check
+expect_eq "$code" 5 "unreachable exit"
+expect_eq "$(get network.protonpack_server.endpoint_host)" 198.51.100.4 "kept endpoint"
+rm "$FAKE/down"
+
+# Rotation every hour while the server answers.
+reset
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+echo "proton-pack.main.rotate_hours=1" >>"$FAKE/uci"
+run check
+echo 4700 >"$FAKE/now"
+echo 4690 >"$FAKE/handshake"
+answer '/v1/peer?avoid=CH%231' 200 "$(peer 'CH#2' CH 198.51.100.2)"
+: >"$FAKE/requests"
+run check
+expect_eq "$(requests)" '/v1/peer?avoid=CH%231' "rotation request"
+
+# After a reboot the configured server stays while it answers.
+reset
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run check
+sed -i '/^proton-pack.main.server=/d; /^proton-pack.main.connected_at=/d' "$FAKE/uci"
+echo 1010 >"$FAKE/handshake"
+: >"$FAKE/requests"
+run check
+expect_eq "$(requests)" "" "requests after reboot"
+expect_eq "$(get proton-pack.main.server)" 'CH#1' "server after reboot"
+
+# Switching country stores it only when a server there was handed out.
+reset
+answer '/v1/peer?country=DE' 200 "$(peer 'DE#1' DE 198.51.100.5)"
+run country de
+expect_eq "$code" 0 "country exit"
+expect_eq "$(get proton-pack.main.country)" DE "stored country"
+answer '/v1/peer?country=XX' 422
+answer /v1/countries 200 '{"items":[{"code":"CH","servers":2},{"code":"DE","servers":1}],"total":2}'
+run country xx
+expect_eq "$code" 3 "unknown country exit"
+expect_eq "$(get proton-pack.main.country)" DE "country after refusal"
+case "$output" in *"country XX"*) ;; *) fail "unknown country message: $output" ;; esac
+
+# A country with servers but no answer points at the broker's session.
+answer '/v1/peer?country=CH' 422
+run country ch
+expect_eq "$code" 4 "broker refusal exit"
+
+# A refused token is its own failure, and the token never shows up in output or logs.
+reset
+echo "other" >"$FAKE/token"
+run check
+expect_eq "$code" 2 "refused token exit"
+if grep -rq router-token "$FAKE/log" || [[ "$output" == *router-token* ]]; then
+	fail "token printed"
+fi
+
+# Status, and the public key for registration.
+reset
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run check
+echo 1005 >"$FAKE/handshake"
+run status
+expect_eq "$code" 0 "status exit while up"
+case "$output" in *"state: up"*"server: CH#1"*) ;; *) fail "status output: $output" ;; esac
+run key
+expect_eq "$output" "public-of-private" "public key"
+
+if [ "$failures" -gt 0 ]; then
+	echo "$failures failure(s)" >&2
+	exit 1
+fi
+echo "openwrt: all checks passed"

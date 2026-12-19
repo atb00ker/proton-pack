@@ -1,0 +1,5 @@
+#!/bin/sh
+# The two jsonfilter forms proton-pack uses, on jq.
+json=$2
+expression=$(echo "$4" | sed 's/^@//; s/\[\*\]/[]/g')
+echo "$json" | jq -r "$expression // empty"

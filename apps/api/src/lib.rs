@@ -10,7 +10,7 @@ pub mod routes;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::middleware::from_fn;
+use axum::middleware::{from_fn, map_response};
 use proton_pack_core::{TunnelService, VpnService, hash_token};
 use proton_pack_middleware::{not_found, request_id, request_logger, security_headers};
 
@@ -44,6 +44,7 @@ pub fn create_app(dependencies: AppDependencies) -> Router {
     router
         .merge(routes::docs::router(openapi))
         .fallback(not_found)
+        .layer(map_response(helpers::auth::challenge))
         .layer(from_fn(request_logger))
         .layer(from_fn(request_id))
         .layer(from_fn(security_headers))
