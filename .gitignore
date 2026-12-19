@@ -7,6 +7,7 @@ dist
 out
 
 # env files
+.state
 .env
 .env*.local
 

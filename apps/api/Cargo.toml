@@ -9,10 +9,15 @@ license.workspace = true
 
 [dependencies]
 axum = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
 proton-pack-contracts = { workspace = true }
 proton-pack-core = { workspace = true }
 proton-pack-logger = { workspace = true }
 proton-pack-middleware = { workspace = true }
+proton-pack-proton = { workspace = true }
+proton-pack-state = { workspace = true }
+rpassword = { workspace = true }
 # `rc` serializes the shared `Arc<OpenApi>` that `/doc` returns.
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
@@ -23,7 +28,7 @@ utoipa = { workspace = true }
 utoipa-axum = { workspace = true }
 
 [dev-dependencies]
-base64 = { workspace = true }
+async-trait = { workspace = true }
 http-body-util = { workspace = true }
 sha2 = { workspace = true }
 tower = { workspace = true, features = ["util"] }

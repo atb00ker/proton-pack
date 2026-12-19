@@ -1,0 +1,115 @@
+//! The state volume: files only the container user can read, written atomically.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use proton_pack_core::{Client, ClientStore, DomainError, DomainResult};
+use serde::{Deserialize, Serialize};
+
+/// Writes `bytes` to `path` with mode `0600` (parent directory `0700`) through a temporary file
+/// and a rename, so readers never see a partial file.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let temporary = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredClient {
+    name: String,
+    public_key: String,
+    token_hash: String,
+    certificate_expires_at: Option<i64>,
+}
+
+/// Registered clients as JSON in one file.
+pub struct FileClientStore {
+    path: PathBuf,
+}
+
+impl FileClientStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl ClientStore for FileClientStore {
+    fn load(&self) -> DomainResult<Vec<Client>> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(DomainError::internal("state.clients.read.failed", error)),
+        };
+        let stored: Vec<StoredClient> = serde_json::from_slice(&bytes)
+            .map_err(|error| DomainError::internal("state.clients.parse.failed", error))?;
+        Ok(stored
+            .into_iter()
+            .map(|client| Client {
+                name: client.name,
+                public_key: client.public_key,
+                token_hash: client.token_hash,
+                certificate_expires_at: client.certificate_expires_at,
+            })
+            .collect())
+    }
+
+    fn save(&self, clients: &[Client]) -> DomainResult<()> {
+        let stored: Vec<StoredClient> = clients
+            .iter()
+            .map(|client| StoredClient {
+                name: client.name.clone(),
+                public_key: client.public_key.clone(),
+                token_hash: client.token_hash.clone(),
+                certificate_expires_at: client.certificate_expires_at,
+            })
+            .collect();
+        let bytes = serde_json::to_vec_pretty(&stored)
+            .map_err(|error| DomainError::internal("state.clients.encode.failed", error))?;
+        write_private(&self.path, &bytes)
+            .map_err(|error| DomainError::internal("state.clients.write.failed", error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn stores_clients_privately() {
+        let dir = std::env::temp_dir().join(format!("proton-pack-state-{}", std::process::id()));
+        let store = FileClientStore::new(dir.join("clients.json"));
+        assert!(store.load().expect("empty").is_empty());
+        let client = Client {
+            name: "router".to_owned(),
+            public_key: "key".to_owned(),
+            token_hash: "hash".to_owned(),
+            certificate_expires_at: Some(42),
+        };
+        store.save(std::slice::from_ref(&client)).expect("saved");
+        assert_eq!(store.load().expect("loaded"), vec![client]);
+        let mode = fs::metadata(dir.join("clients.json"))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+}

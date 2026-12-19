@@ -1,0 +1,11 @@
+//! VPN domain: the Proton server catalog, registered clients and the peers handed to them.
+
+pub mod entities;
+pub mod ports;
+pub mod service;
+
+pub use crate::domains::vpn::entities::{
+    Catalog, Client, Country, Endpoint, Peer, Server, SessionState, Status, hash_token,
+};
+pub use crate::domains::vpn::ports::{ClientStore, VpnProvider};
+pub use crate::domains::vpn::service::{CERTIFICATE_RENEWAL_SECONDS, VpnService};

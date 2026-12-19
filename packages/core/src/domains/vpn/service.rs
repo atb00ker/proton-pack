@@ -1,0 +1,349 @@
+//! Use cases of the router API: register clients, hand out peers, keep certificates fresh.
+
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use crate::domains::vpn::entities::{Catalog, Client, Country, Peer, SessionState, Status};
+use crate::domains::vpn::ports::{ClientStore, VpnProvider};
+use crate::shared::errors::{DomainError, DomainResult};
+
+/// Certificates are renewed when they expire within this many seconds (30 days).
+pub const CERTIFICATE_RENEWAL_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+struct Snapshot {
+    catalog: Catalog,
+    refreshed_at: i64,
+}
+
+pub struct VpnService {
+    provider: Arc<dyn VpnProvider>,
+    store: Arc<dyn ClientStore>,
+    clients: Mutex<Vec<Client>>,
+    snapshot: RwLock<Option<Snapshot>>,
+}
+
+impl VpnService {
+    pub fn new(provider: Arc<dyn VpnProvider>, store: Arc<dyn ClientStore>) -> DomainResult<Self> {
+        let clients = store.load()?;
+        Ok(Self {
+            provider,
+            store,
+            clients: Mutex::new(clients),
+            snapshot: RwLock::new(None),
+        })
+    }
+
+    /// Registers a client under `token`. Each name and each key is used once.
+    pub fn register(&self, name: &str, public_key: &str, token: &str) -> DomainResult<Client> {
+        let client = Client::new(name, public_key, token)?;
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if clients
+            .iter()
+            .any(|known| known.name == client.name || known.public_key == client.public_key)
+        {
+            return Err(DomainError::business_rule(
+                "A client with this name or public key is already registered.",
+                "CLIENT_EXISTS",
+            ));
+        }
+        clients.push(client.clone());
+        self.store.save(&clients)?;
+        Ok(client)
+    }
+
+    pub fn remove(&self, name: &str) -> DomainResult<()> {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = clients.len();
+        clients.retain(|client| client.name != name);
+        if clients.len() == before {
+            return Err(DomainError::not_found("Client", name));
+        }
+        self.store.save(&clients)
+    }
+
+    /// The client that owns `token`, if any.
+    pub fn authenticate(&self, token: &str) -> Option<Client> {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|client| client.matches(token))
+            .cloned()
+    }
+
+    /// Fetches the server list from Proton and keeps it for peers and countries.
+    pub async fn refresh(&self, now: i64) -> DomainResult<usize> {
+        self.require_session()?;
+        let catalog = self.provider.catalog().await?;
+        let count = catalog.servers.len();
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Snapshot {
+            catalog,
+            refreshed_at: now,
+        });
+        Ok(count)
+    }
+
+    /// A peer for `client` in `country` (or the best server anywhere), avoiding `avoid`.
+    /// Registers or renews the client's certificate first when needed.
+    pub async fn peer(
+        &self,
+        client: &Client,
+        country: Option<&str>,
+        avoid: Option<&str>,
+        now: i64,
+    ) -> DomainResult<Peer> {
+        self.require_session()?;
+        if !self.has_snapshot() {
+            self.refresh(now).await?;
+        }
+        self.ensure_certificate(&client.name, now).await?;
+        self.read_snapshot(|catalog| catalog.pick(country, avoid))
+    }
+
+    pub fn countries(&self) -> DomainResult<Vec<Country>> {
+        self.require_session()?;
+        self.read_snapshot(|catalog| Ok(catalog.countries()))
+    }
+
+    pub fn status(&self, client: &Client) -> Status {
+        let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        let certificate_expires_at = self
+            .clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|known| known.name == client.name)
+            .and_then(|known| known.certificate_expires_at);
+        Status {
+            session: self.provider.session(),
+            servers: snapshot
+                .as_ref()
+                .map_or(0, |snapshot| snapshot.catalog.servers.len()),
+            refreshed_at: snapshot.as_ref().map(|snapshot| snapshot.refreshed_at),
+            certificate_expires_at,
+        }
+    }
+
+    /// Renews every certificate that expires within [`CERTIFICATE_RENEWAL_SECONDS`]. Returns
+    /// how many were renewed; stops at the first failure.
+    pub async fn renew(&self, now: i64) -> DomainResult<usize> {
+        self.require_session()?;
+        let due: Vec<String> = self
+            .clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|client| needs_certificate(client, now))
+            .map(|client| client.name.clone())
+            .collect();
+        for name in &due {
+            self.ensure_certificate(name, now).await?;
+        }
+        Ok(due.len())
+    }
+
+    async fn ensure_certificate(&self, name: &str, now: i64) -> DomainResult<()> {
+        let Some(client) = self
+            .clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|client| client.name == name)
+            .cloned()
+        else {
+            return Err(DomainError::not_found("Client", name));
+        };
+        if !needs_certificate(&client, now) {
+            return Ok(());
+        }
+        let expires_at = self
+            .provider
+            .certify(&client.public_key, &client.name)
+            .await?;
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stored) = clients.iter_mut().find(|stored| stored.name == name) {
+            stored.certificate_expires_at = Some(expires_at);
+        }
+        self.store.save(&clients)
+    }
+
+    fn require_session(&self) -> DomainResult<()> {
+        match self.provider.session() {
+            SessionState::Active => Ok(()),
+            SessionState::LoggedOut => Err(DomainError::business_rule(
+                "The container is not logged in to Proton. Run the login command.",
+                "NOT_LOGGED_IN",
+            )),
+            SessionState::Expired => Err(DomainError::business_rule(
+                "The Proton session expired. Run the login command again.",
+                "SESSION_EXPIRED",
+            )),
+        }
+    }
+
+    fn has_snapshot(&self) -> bool {
+        self.snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn read_snapshot<T>(&self, read: impl FnOnce(&Catalog) -> DomainResult<T>) -> DomainResult<T> {
+        let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        match snapshot.as_ref() {
+            Some(snapshot) => read(&snapshot.catalog),
+            None => Err(DomainError::business_rule(
+                "The server list has not been loaded yet.",
+                "NO_SERVER_AVAILABLE",
+            )),
+        }
+    }
+}
+
+fn needs_certificate(client: &Client, now: i64) -> bool {
+    client
+        .certificate_expires_at
+        .is_none_or(|expires_at| expires_at - now < CERTIFICATE_RENEWAL_SECONDS)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::domains::vpn::entities::{Endpoint, Server};
+
+    const KEY: &str = "q0Bm0tYQ1z0eAyVnZ3c8v3Yq0Bm0tYQ1z0eAyVnZ3c8=";
+    const OTHER_KEY: &str = "Yq0Bm0tYQ1z0eAyVnZ3c8v3q0Bm0tYQ1z0eAyVnZ3c8=";
+    const YEAR: i64 = 365 * 24 * 60 * 60;
+
+    struct FakeProvider {
+        session: SessionState,
+        certified: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl VpnProvider for FakeProvider {
+        fn session(&self) -> SessionState {
+            self.session
+        }
+
+        async fn catalog(&self) -> DomainResult<Catalog> {
+            Ok(Catalog {
+                max_tier: 2,
+                servers: vec![Server {
+                    name: "CH#1".to_owned(),
+                    country: "CH".to_owned(),
+                    tier: 2,
+                    features: 0,
+                    online: true,
+                    load: 10,
+                    score: 1.0,
+                    endpoints: vec![Endpoint {
+                        ip: "192.0.2.1".to_owned(),
+                        public_key: KEY.to_owned(),
+                    }],
+                }],
+            })
+        }
+
+        async fn certify(&self, _public_key: &str, _device_name: &str) -> DomainResult<i64> {
+            self.certified.fetch_add(1, Ordering::SeqCst);
+            Ok(YEAR)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryStore(Mutex<Vec<Client>>);
+
+    impl ClientStore for MemoryStore {
+        fn load(&self) -> DomainResult<Vec<Client>> {
+            Ok(self.0.lock().expect("lock").clone())
+        }
+
+        fn save(&self, clients: &[Client]) -> DomainResult<()> {
+            *self.0.lock().expect("lock") = clients.to_vec();
+            Ok(())
+        }
+    }
+
+    fn setup(session: SessionState) -> (VpnService, Arc<FakeProvider>, Arc<MemoryStore>) {
+        let provider = Arc::new(FakeProvider {
+            session,
+            certified: AtomicUsize::new(0),
+        });
+        let store = Arc::new(MemoryStore::default());
+        let service = VpnService::new(provider.clone(), store.clone()).expect("service");
+        (service, provider, store)
+    }
+
+    #[tokio::test]
+    async fn hands_out_a_peer_and_certifies_once() {
+        let (service, provider, store) = setup(SessionState::Active);
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        let peer = service.peer(&client, None, None, 0).await.expect("peer");
+        assert_eq!(peer.server_name, "CH#1");
+        service
+            .peer(&client, Some("ch"), None, 1)
+            .await
+            .expect("peer");
+        assert_eq!(provider.certified.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.load().expect("load")[0].certificate_expires_at,
+            Some(YEAR)
+        );
+    }
+
+    #[tokio::test]
+    async fn renews_certificates_close_to_expiry() {
+        let (service, provider, _) = setup(SessionState::Active);
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        service.peer(&client, None, None, 0).await.expect("peer");
+        assert_eq!(service.renew(0).await.expect("nothing due"), 0);
+        let due = YEAR - CERTIFICATE_RENEWAL_SECONDS + 1;
+        assert_eq!(service.renew(due).await.expect("renewed"), 1);
+        assert_eq!(provider.certified.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reports_the_session_state() {
+        let (service, _, _) = setup(SessionState::Expired);
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        let error = service
+            .peer(&client, None, None, 0)
+            .await
+            .expect_err("expired");
+        assert_eq!(error.code(), "SESSION_EXPIRED");
+        let (service, _, _) = setup(SessionState::LoggedOut);
+        assert_eq!(
+            service.countries().expect_err("logged out").code(),
+            "NOT_LOGGED_IN"
+        );
+    }
+
+    #[test]
+    fn authenticates_and_removes_clients() {
+        let (service, _, _) = setup(SessionState::Active);
+        service
+            .register("router", KEY, "token")
+            .expect("registered");
+        assert!(service.authenticate("token").is_some());
+        assert!(service.authenticate("wrong").is_none());
+        let duplicate = service.register("other", KEY, "t2").expect_err("same key");
+        assert_eq!(duplicate.code(), "CLIENT_EXISTS");
+        service.register("other", OTHER_KEY, "t2").expect("second");
+        service.remove("router").expect("removed");
+        assert!(service.authenticate("token").is_none());
+        assert!(service.remove("router").is_err());
+    }
+}

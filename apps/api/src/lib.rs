@@ -11,18 +11,27 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::middleware::from_fn;
+use proton_pack_core::{VpnService, hash_token};
 use proton_pack_middleware::{not_found, request_id, request_logger, security_headers};
 
 pub use crate::config::{AppConfig, AppState};
 
 pub struct AppDependencies {
     pub config: AppConfig,
+    pub vpn: Arc<VpnService>,
+    pub admin_token: String,
 }
 
 pub fn create_app(dependencies: AppDependencies) -> Router {
-    let AppDependencies { config } = dependencies;
+    let AppDependencies {
+        config,
+        vpn,
+        admin_token,
+    } = dependencies;
     let state = AppState {
         config: Arc::new(config),
+        vpn,
+        admin_token_hash: hash_token(&admin_token).into(),
     };
 
     let (router, openapi) = routes::router().split_for_parts();

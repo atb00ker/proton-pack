@@ -24,6 +24,8 @@ Dependencies point inward: adapters depend on the domain, never the reverse. See
 | `packages/contracts` (`proton-pack-contracts`) | Request/response DTOs, OpenAPI schemas | core, apps, middleware, `axum` |
 | `packages/middleware` (`proton-pack-middleware`) | Security headers, error handler, request id, request logger, `JsonBody` | apps |
 | `packages/logger` (`proton-pack-logger`) | tracing subscriber setup | apps, contracts, middleware, `axum` |
+| `packages/proton` (`proton-pack-proton`) | Proton API client, implements `VpnProvider` | apps, contracts, middleware, logger, `axum`, `utoipa` |
+| `packages/state` (`proton-pack-state`) | Files in the state directory, implements `ClientStore` | apps, contracts, middleware, logger, proton, `axum`, `utoipa` |
 | `apps/api` (`proton-pack-api`) | Composition root, env parsing, OpenAPI routes, entrypoint | (may use every crate above) |
 
 Adapters that talk to the outside world (the Proton API, WireGuard, files in the state volume) get their own crate under `packages/` that implements a core port, and are wired in the composition root.

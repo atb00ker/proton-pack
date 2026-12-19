@@ -1,0 +1,29 @@
+meta {
+  name: 02-00 Register Without Token
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/v1/clients
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "name": "bruno",
+    "publicKey": "q0Bm0tYQ1z0eAyVnZ3c8v3Yq0Bm0tYQ1z0eAyVnZ3c8="
+  }
+}
+
+assert {
+  res.status: eq 401
+  res.body.code: eq UNAUTHORIZED
+}
+
+docs {
+  **Endpoint:** `POST /v1/clients`
+
+  **This test verifies:** registering a client needs the administrator token.
+}

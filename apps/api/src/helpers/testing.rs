@@ -1,15 +1,26 @@
 //! Helpers for colocated route tests.
 
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
-use proton_pack_core::{Environment, LogLevel};
+use proton_pack_core::{
+    Catalog, Client, ClientStore, DomainResult, Endpoint, Environment, LogLevel, Server,
+    SessionState, VpnProvider, VpnService,
+};
 use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::config::AppConfig;
 use crate::{AppDependencies, create_app};
+
+pub const ADMIN_TOKEN: &str = "admin-token";
+pub const KEY: &str = "q0Bm0tYQ1z0eAyVnZ3c8v3Yq0Bm0tYQ1z0eAyVnZ3c8=";
 
 /// Local config for route tests.
 pub fn config() -> AppConfig {
@@ -18,12 +29,82 @@ pub fn config() -> AppConfig {
         host: "127.0.0.1".to_owned(),
         port: 3000,
         log_level: LogLevel::Error,
+        server: true,
+        state_dir: PathBuf::from("/nonexistent"),
+        admin_token_file: None,
+        proton_api_url: "http://127.0.0.1:1".to_owned(),
+        proton_app_version: "test".to_owned(),
+        proton_user_agent: "test".to_owned(),
+        refresh_interval: Duration::from_secs(60),
+        relogin: None,
     }
 }
 
-pub fn app() -> Router {
-    create_app(AppDependencies { config: config() })
+/// One Swiss and one German server; certificates last a year.
+pub struct FakeProvider(pub SessionState);
+
+#[async_trait]
+impl VpnProvider for FakeProvider {
+    fn session(&self) -> SessionState {
+        self.0
+    }
+
+    async fn catalog(&self) -> DomainResult<Catalog> {
+        let server = |name: &str, country: &str, score: f64| Server {
+            name: name.to_owned(),
+            country: country.to_owned(),
+            tier: 2,
+            features: 0,
+            online: true,
+            load: 10,
+            score,
+            endpoints: vec![Endpoint {
+                ip: "192.0.2.1".to_owned(),
+                public_key: KEY.to_owned(),
+            }],
+        };
+        Ok(Catalog {
+            max_tier: 2,
+            servers: vec![server("CH#1", "CH", 1.0), server("DE#1", "DE", 2.0)],
+        })
+    }
+
+    async fn certify(&self, _public_key: &str, _device_name: &str) -> DomainResult<i64> {
+        Ok(31_536_000)
+    }
 }
+
+#[derive(Default)]
+pub struct MemoryStore(Mutex<Vec<Client>>);
+
+impl ClientStore for MemoryStore {
+    fn load(&self) -> DomainResult<Vec<Client>> {
+        Ok(self.0.lock().expect("lock").clone())
+    }
+
+    fn save(&self, clients: &[Client]) -> DomainResult<()> {
+        *self.0.lock().expect("lock") = clients.to_vec();
+        Ok(())
+    }
+}
+
+pub fn app_with(session: SessionState) -> Router {
+    let vpn = VpnService::new(
+        Arc::new(FakeProvider(session)),
+        Arc::new(MemoryStore::default()),
+    )
+    .expect("service");
+    create_app(AppDependencies {
+        config: config(),
+        vpn: Arc::new(vpn),
+        admin_token: ADMIN_TOKEN.to_owned(),
+    })
+}
+
+pub fn app() -> Router {
+    app_with(SessionState::Active)
+}
+
 pub struct TestResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -53,4 +134,25 @@ pub async fn get(app: Router, uri: &str) -> TestResponse {
         .body(Body::empty())
         .expect("request");
     send(app, request).await
+}
+
+/// Sends `method uri` with an optional bearer token and JSON body.
+pub async fn call(
+    app: Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> TestResponse {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    };
+    send(app, request.expect("request")).await
 }

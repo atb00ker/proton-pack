@@ -1,0 +1,26 @@
+meta {
+  name: 02-06 Removed Token
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/v1/status
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{clientToken}}
+}
+
+assert {
+  res.status: eq 401
+  res.body.code: eq UNAUTHORIZED
+}
+
+docs {
+  **Endpoint:** `GET /v1/status`
+
+  **This test verifies:** a removed client's token stops working at once.
+}

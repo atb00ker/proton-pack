@@ -1,0 +1,320 @@
+//! [`VpnProvider`] on Proton's API: the server list and persistent certificates, with the
+//! session refreshed (and optionally signed in again) when Proton stops accepting it.
+
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use proton_pack_core::{
+    Catalog, DomainError, DomainResult, Endpoint, Server, SessionState, VpnProvider,
+};
+use reqwest::Method;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::api::{Credentials, ProtonApi};
+use crate::error::ProtonError;
+use crate::keys::ed25519_pem;
+use crate::login::{refresh, sign_in, submit_code};
+use crate::session::Session;
+use crate::totp;
+
+/// Persistent certificates last up to a year.
+const CERTIFICATE_DURATION: &str = "525600 min";
+
+/// Account material for signing in again without a person, off unless all three are supplied.
+pub struct Relogin {
+    pub username: String,
+    pub password: String,
+    pub totp_secret: String,
+}
+
+pub struct ProtonProvider {
+    api: ProtonApi,
+    path: PathBuf,
+    session: tokio::sync::Mutex<Option<Session>>,
+    state: Mutex<SessionState>,
+    relogin: Option<Relogin>,
+}
+
+impl ProtonProvider {
+    /// Loads the session stored at `path`, if any.
+    pub fn new(
+        api: ProtonApi,
+        path: PathBuf,
+        relogin: Option<Relogin>,
+    ) -> Result<Self, ProtonError> {
+        let session = Session::load(&path)?;
+        let state = if session.is_some() {
+            SessionState::Active
+        } else {
+            SessionState::LoggedOut
+        };
+        Ok(Self {
+            api,
+            path,
+            session: tokio::sync::Mutex::new(session),
+            state: Mutex::new(state),
+            relogin,
+        })
+    }
+
+    fn set_state(&self, state: SessionState) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    /// Sends an authenticated request, refreshing or signing in again once on `401`.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, ProtonError> {
+        let mut guard = self.session.lock().await;
+        let Some(session) = guard.clone() else {
+            return Err(ProtonError::Unauthorized);
+        };
+        match self.send(&session, method.clone(), path, body).await {
+            Err(ProtonError::Unauthorized) => {}
+            other => return other,
+        }
+
+        let renewed = self.renew(&session).await?;
+        renewed.save(&self.path)?;
+        *guard = Some(renewed.clone());
+        self.set_state(SessionState::Active);
+        tracing::info!("proton.session.renewed");
+        self.send(&renewed, method, path, body).await
+    }
+
+    /// New tokens from the refresh token, or from signing in again when that is configured.
+    async fn renew(&self, session: &Session) -> Result<Session, ProtonError> {
+        let error = match refresh(&self.api, session).await {
+            Ok(renewed) => return Ok(renewed),
+            Err(error) => error,
+        };
+        tracing::warn!(reason = %error, "proton.session.refresh.failed");
+        self.sign_in_again().await.map_err(|error| {
+            self.set_state(SessionState::Expired);
+            tracing::warn!(reason = %error, "proton.session.expired");
+            ProtonError::Unauthorized
+        })
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        session: &Session,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, ProtonError> {
+        let credentials = Credentials {
+            uid: &session.uid,
+            access_token: Some(&session.access_token),
+        };
+        self.api.send(method, path, Some(credentials), body).await
+    }
+
+    async fn sign_in_again(&self) -> Result<Session, ProtonError> {
+        let Some(relogin) = &self.relogin else {
+            return Err(ProtonError::Unauthorized);
+        };
+        let pending = sign_in(&self.api, &relogin.username, &relogin.password).await?;
+        if pending.needs_code {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let code = totp::code(&relogin.totp_secret, now)?;
+            submit_code(&self.api, &pending.session, &code).await?;
+        }
+        tracing::info!("proton.session.signed-in-again");
+        Ok(pending.session)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Account {
+    #[serde(rename = "VPN")]
+    vpn: AccountVpn,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AccountVpn {
+    #[serde(default)]
+    max_tier: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Logicals {
+    logical_servers: Vec<Logical>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Logical {
+    name: String,
+    exit_country: String,
+    #[serde(default)]
+    tier: u8,
+    #[serde(default)]
+    features: u32,
+    #[serde(default)]
+    status: u8,
+    #[serde(default)]
+    load: u8,
+    #[serde(default)]
+    score: f64,
+    #[serde(default)]
+    servers: Vec<Physical>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Physical {
+    #[serde(rename = "EntryIP")]
+    entry_ip: String,
+    #[serde(rename = "X25519PublicKey", default)]
+    public_key: Option<String>,
+    #[serde(default)]
+    status: u8,
+}
+
+impl From<Logical> for Server {
+    fn from(logical: Logical) -> Self {
+        Self {
+            name: logical.name,
+            country: logical.exit_country.to_ascii_uppercase(),
+            tier: logical.tier,
+            features: logical.features,
+            online: logical.status == 1,
+            load: logical.load,
+            score: logical.score,
+            endpoints: logical
+                .servers
+                .into_iter()
+                .filter(|physical| physical.status == 1)
+                .filter_map(|physical| {
+                    physical.public_key.map(|public_key| Endpoint {
+                        ip: physical.entry_ip,
+                        public_key,
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Certificate {
+    expiration_time: i64,
+}
+
+#[async_trait]
+impl VpnProvider for ProtonProvider {
+    fn session(&self) -> SessionState {
+        let state = *self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state == SessionState::Active {
+            return state;
+        }
+        // The login command writes a new session file while the server runs; pick it up.
+        let Ok(mut guard) = self.session.try_lock() else {
+            return state;
+        };
+        match Session::load(&self.path) {
+            Ok(Some(stored))
+                if guard
+                    .as_ref()
+                    .is_none_or(|known| known.refresh_token != stored.refresh_token) =>
+            {
+                *guard = Some(stored);
+                self.set_state(SessionState::Active);
+                tracing::info!("proton.session.loaded");
+                SessionState::Active
+            }
+            _ => state,
+        }
+    }
+
+    async fn catalog(&self) -> DomainResult<Catalog> {
+        let account: Account = self.call(Method::GET, "/vpn/v2", None).await?;
+        let logicals: Logicals = self
+            .call(Method::GET, "/vpn/v1/logicals?WithState=true", None)
+            .await?;
+        Ok(Catalog {
+            max_tier: account.vpn.max_tier,
+            servers: logicals
+                .logical_servers
+                .into_iter()
+                .map(Server::from)
+                .collect(),
+        })
+    }
+
+    async fn certify(&self, public_key: &str, device_name: &str) -> DomainResult<i64> {
+        let pem = ed25519_pem(public_key).ok_or_else(|| {
+            DomainError::validation("The public key is not a usable WireGuard key.")
+                .with_field("publicKey")
+        })?;
+        let body = json!({
+            "ClientPublicKey": pem,
+            "Mode": "persistent",
+            "DeviceName": device_name,
+            "Duration": CERTIFICATE_DURATION,
+            "Features": {
+                "NetShieldLevel": 0,
+                "RandomNAT": true,
+                "PortForwarding": false,
+                "SplitTCP": true,
+            },
+        });
+        let certificate: Certificate = self
+            .call(Method::POST, "/vpn/v1/certificate", Some(&body))
+            .await?;
+        tracing::info!(
+            device = device_name,
+            expires_at = certificate.expiration_time,
+            "proton.certificate.registered"
+        );
+        Ok(certificate.expiration_time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_logical_servers() {
+        let logical: Logical = serde_json::from_value(json!({
+            "Name": "CH#10",
+            "ExitCountry": "ch",
+            "Tier": 2,
+            "Features": 4,
+            "Status": 1,
+            "Load": 23,
+            "Score": 1.25,
+            "Servers": [
+                { "EntryIP": "192.0.2.10", "X25519PublicKey": "key=", "Status": 1 },
+                { "EntryIP": "192.0.2.11", "X25519PublicKey": "other=", "Status": 0 },
+                { "EntryIP": "192.0.2.12", "Status": 1 }
+            ]
+        }))
+        .expect("logical");
+        let server = Server::from(logical);
+        assert_eq!(server.country, "CH");
+        assert!(server.online);
+        assert_eq!(
+            server.endpoints,
+            vec![Endpoint {
+                ip: "192.0.2.10".to_owned(),
+                public_key: "key=".to_owned(),
+            }]
+        );
+    }
+}
