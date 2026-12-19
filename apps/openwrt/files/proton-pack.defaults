@@ -1,0 +1,29 @@
+#!/bin/sh
+# First install: a WireGuard interface with a new key, and a firewall zone that LAN traffic is
+# forwarded into. Kept as is on upgrades. The private key never leaves the router.
+
+chmod 0600 /etc/config/proton-pack /etc/config/network
+
+[ -n "$(uci -q get network.proton)" ] && exit 0
+
+uci set network.proton=interface
+uci set network.proton.proto=wireguard
+uci set network.proton.private_key="$(wg genkey)"
+uci add_list network.proton.addresses=10.2.0.2/32
+uci add_list network.proton.dns=10.2.0.1
+uci commit network
+
+uci set firewall.proton=zone
+uci set firewall.proton.name=proton
+uci set firewall.proton.input=REJECT
+uci set firewall.proton.output=ACCEPT
+uci set firewall.proton.forward=REJECT
+uci set firewall.proton.masq=1
+uci set firewall.proton.mtu_fix=1
+uci add_list firewall.proton.network=proton
+uci set firewall.lan_proton=forwarding
+uci set firewall.lan_proton.src=lan
+uci set firewall.lan_proton.dest=proton
+uci commit firewall
+
+exit 0

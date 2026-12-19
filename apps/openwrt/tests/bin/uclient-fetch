@@ -1,0 +1,26 @@
+#!/bin/sh
+# Fake broker: answers from $FAKE/answers/<path with / ? & = % replaced by _>; the first line is
+# the HTTP status. Records each path in $FAKE/requests.
+password=""
+while [ $# -gt 1 ]; do
+	[ "$1" = --password ] && password=$2
+	shift
+done
+path="/${1#*://*/}"
+echo "$path" >>"$FAKE/requests"
+if [ -e "$FAKE/down" ]; then
+	echo "Connection error: Connection refused" >&2
+	exit 4
+fi
+if [ "$password" != "$(cat "$FAKE/token")" ]; then
+	echo "HTTP error 401" >&2
+	exit 8
+fi
+answer="$FAKE/answers/$(echo "$path" | tr '/?&=%' '_____')"
+[ -e "$answer" ] || answer=/dev/null
+status=$(head -n 1 "$answer")
+if [ "$status" != 200 ]; then
+	echo "HTTP error ${status:-404}" >&2
+	exit 8
+fi
+tail -n +2 "$answer"

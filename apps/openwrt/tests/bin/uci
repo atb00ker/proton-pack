@@ -1,0 +1,35 @@
+#!/bin/sh
+# Fake uci over "key=value" lines in $FAKE/uci; lists are "key+=value". State (-P) shares it.
+db="$FAKE/uci"
+touch "$db"
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-q) shift ;;
+		-P) shift 2 ;;
+		*) break ;;
+	esac
+done
+command=$1
+target=$2
+case "$command" in
+	get)
+		value=$(grep -F "$target=" "$db" | grep "^$target=" | tail -n 1)
+		[ -n "$value" ] || exit 1
+		echo "${value#*=}"
+		;;
+	set)
+		key=${target%%=*}
+		grep -v "^$key=" "$db" >"$db.new"
+		mv "$db.new" "$db"
+		echo "$target" >>"$db"
+		;;
+	add_list)
+		echo "${target%%=*}+=${target#*=}" >>"$db"
+		;;
+	delete)
+		grep -v -e "^$target=" -e "^$target\." -e "^$target+=" "$db" >"$db.new"
+		mv "$db.new" "$db"
+		;;
+	commit) ;;
+	*) exit 1 ;;
+esac
