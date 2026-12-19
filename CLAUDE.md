@@ -1,5 +1,7 @@
 # Proton Pack Development
 
+Before starting a substantial task, check the current [DotMCP development working agreement](https://github.com/atb00ker/dotmcp/blob/main/development/CLAUDE.md) and its linked rules and skills on the default branch. Follow the guidance relevant to the task alongside the user’s latest instructions and this repository’s instructions. If DotMCP is unavailable, use the owner’s reviewed brief and local guidance, and report the access limitation.
+
 Start with the [DotMCP development working agreement](https://github.com/atb00ker/dotmcp/blob/main/development/CLAUDE.md). Follow its links for the current task, including planning, review and shipping. This file maps those steps to the workspace. When private DotMCP access is unavailable, use the owner's reviewed brief and the repository's own instructions.
 
 Proton Pack is one `protonvpn` container (Rust, axum) that holds the Proton session, serves WireGuard peers to OpenWrt routers and optionally runs its own tunnel, plus a minimal OpenWrt package. The design and its decisions are in the [GitHub issues](https://github.com/atb00ker/proton-pack/issues), starting with #8. There is no web app and no database.
