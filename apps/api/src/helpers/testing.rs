@@ -10,8 +10,9 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use proton_pack_core::{
-    Catalog, Client, ClientStore, DomainResult, Endpoint, Environment, LogLevel, Server,
-    SessionState, VpnProvider, VpnService,
+    Catalog, Client, ClientStore, DomainResult, Endpoint, Environment, LogLevel, Peer, Server,
+    SessionState, Traffic, TunnelDriver, TunnelKey, TunnelKeyStore, TunnelService, VpnProvider,
+    VpnService,
 };
 use serde_json::Value;
 use tower::ServiceExt;
@@ -30,6 +31,7 @@ pub fn config() -> AppConfig {
         port: 3000,
         log_level: LogLevel::Error,
         server: true,
+        tunnel: None,
         state_dir: PathBuf::from("/nonexistent"),
         admin_token_file: None,
         proton_api_url: "http://127.0.0.1:1".to_owned(),
@@ -89,16 +91,81 @@ impl ClientStore for MemoryStore {
 }
 
 pub fn app_with(session: SessionState) -> Router {
-    let vpn = VpnService::new(
-        Arc::new(FakeProvider(session)),
-        Arc::new(MemoryStore::default()),
-    )
-    .expect("service");
     create_app(AppDependencies {
         config: config(),
-        vpn: Arc::new(vpn),
+        vpn: vpn(session),
+        tunnel: None,
         admin_token: ADMIN_TOKEN.to_owned(),
     })
+}
+
+fn vpn(session: SessionState) -> Arc<VpnService> {
+    Arc::new(
+        VpnService::new(
+            Arc::new(FakeProvider(session)),
+            Arc::new(MemoryStore::default()),
+        )
+        .expect("service"),
+    )
+}
+
+/// A WireGuard interface that records the servers it was pointed at.
+#[derive(Default)]
+pub struct FakeDriver {
+    pub servers: Mutex<Vec<String>>,
+    pub traffic: Mutex<Traffic>,
+}
+
+impl TunnelDriver for FakeDriver {
+    fn generate_key(&self) -> DomainResult<(String, String)> {
+        Ok(("private".to_owned(), KEY.to_owned()))
+    }
+
+    fn connect(&self, _private_key: &str, peer: &Peer) -> DomainResult<()> {
+        self.servers
+            .lock()
+            .expect("lock")
+            .push(peer.server_name.clone());
+        Ok(())
+    }
+
+    fn traffic(&self) -> DomainResult<Traffic> {
+        Ok(*self.traffic.lock().expect("lock"))
+    }
+}
+
+#[derive(Default)]
+struct MemoryKeys(Mutex<Option<TunnelKey>>);
+
+impl TunnelKeyStore for MemoryKeys {
+    fn load(&self) -> DomainResult<Option<TunnelKey>> {
+        Ok(self.0.lock().expect("lock").clone())
+    }
+
+    fn save(&self, key: &TunnelKey) -> DomainResult<()> {
+        *self.0.lock().expect("lock") = Some(key.clone());
+        Ok(())
+    }
+}
+
+/// An app with the tunnel on (best server anywhere) and the router API on or off.
+pub fn tunnel_app(server: bool) -> (Router, Arc<FakeDriver>) {
+    let vpn = vpn(SessionState::Active);
+    let driver = Arc::new(FakeDriver::default());
+    let tunnel = TunnelService::new(
+        vpn.clone(),
+        driver.clone(),
+        Arc::new(MemoryKeys::default()),
+        None,
+    )
+    .expect("tunnel");
+    let app = create_app(AppDependencies {
+        config: AppConfig { server, ..config() },
+        vpn,
+        tunnel: Some(Arc::new(tunnel)),
+        admin_token: ADMIN_TOKEN.to_owned(),
+    });
+    (app, driver)
 }
 
 pub fn app() -> Router {

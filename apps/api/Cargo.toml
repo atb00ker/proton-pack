@@ -17,6 +17,7 @@ proton-pack-logger = { workspace = true }
 proton-pack-middleware = { workspace = true }
 proton-pack-proton = { workspace = true }
 proton-pack-state = { workspace = true }
+proton-pack-wireguard = { workspace = true }
 rpassword = { workspace = true }
 # `rc` serializes the shared `Arc<OpenApi>` that `/doc` returns.
 serde = { workspace = true, features = ["rc"] }

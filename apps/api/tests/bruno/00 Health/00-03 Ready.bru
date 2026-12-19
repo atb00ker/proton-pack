@@ -1,0 +1,22 @@
+meta {
+  name: 00-03 Ready
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/health/ready
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 200
+  res.body.status: eq ready
+}
+
+docs {
+  **Endpoint:** `GET /health/ready`
+
+  **This test verifies:** with the tunnel off, the server is ready as soon as it listens.
+}

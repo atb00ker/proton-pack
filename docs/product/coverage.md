@@ -4,19 +4,19 @@ Maps each item in [requirements.md](./requirements.md) to an issue, behavior tha
 
 | Requirement | Covered by | State |
 | --- | --- | --- |
-| One `protonvpn` container with the router API and the tunnel, each toggled by an environment variable | [#9](https://github.com/atb00ker/proton-pack/issues/9) (router API), [#5](https://github.com/atb00ker/proton-pack/issues/5) (tunnel) | Router API built, tunnel planned |
+| One `protonvpn` container with the router API and the tunnel, each toggled by an environment variable | [#9](https://github.com/atb00ker/proton-pack/issues/9) (router API), [#5](https://github.com/atb00ker/proton-pack/issues/5) (tunnel) | Built, both parts |
 | Credentials and preferences supplied at start; unattended 2FA limits identified | [#4](https://github.com/atb00ker/proton-pack/issues/4) research (findings posted), [#9](https://github.com/atb00ker/proton-pack/issues/9) (interactive first login, optional TOTP secret) | Built: interactive `server login`, optional TOTP secret file |
-| No account material in output or the image | [#9](https://github.com/atb00ker/proton-pack/issues/9), [#5](https://github.com/atb00ker/proton-pack/issues/5) | Router API built: secrets read from files, tokens hashed, state files `0600`; tunnel planned |
-| Fastest server without a country; chosen country with a clear failure | [#9](https://github.com/atb00ker/proton-pack/issues/9) (`/v1/peer`), [#5](https://github.com/atb00ker/proton-pack/issues/5) | Router API built, tunnel planned |
-| Change country after startup without redoing setup | [#5](https://github.com/atb00ker/proton-pack/issues/5) (container), [#7](https://github.com/atb00ker/proton-pack/issues/7) (router) | Planned |
-| Connection state: container running vs VPN connected vs country change outcome | [#5](https://github.com/atb00ker/proton-pack/issues/5) | Planned |
-| Only the container and containers joining its network use the VPN; host unchanged | [#5](https://github.com/atb00ker/proton-pack/issues/5) | Planned |
+| No account material in output or the image | [#9](https://github.com/atb00ker/proton-pack/issues/9), [#5](https://github.com/atb00ker/proton-pack/issues/5) | Built: secrets read from files, tokens hashed, state files `0600`, no keys in logs or responses |
+| Fastest server without a country; chosen country with a clear failure | [#9](https://github.com/atb00ker/proton-pack/issues/9) (`/v1/peer`), [#5](https://github.com/atb00ker/proton-pack/issues/5) | Built (router API and tunnel) |
+| Change country after startup without redoing setup | [#5](https://github.com/atb00ker/proton-pack/issues/5) (container), [#7](https://github.com/atb00ker/proton-pack/issues/7) (router) | Container built (`PUT /v1/tunnel`); router planned |
+| Connection state: container running vs VPN connected vs country change outcome | [#5](https://github.com/atb00ker/proton-pack/issues/5) | Built: `/health/ready`, `GET /v1/tunnel` (`connecting`, `up`, `down`, last error) |
+| Only the container and containers joining its network use the VPN; host unchanged | [#5](https://github.com/atb00ker/proton-pack/issues/5) | Built; needs a live run on a WireGuard host |
 | Minimal OpenWrt package, footprint measured on a representative router | [#6](https://github.com/atb00ker/proton-pack/issues/6) research (findings posted), [#7](https://github.com/atb00ker/proton-pack/issues/7) | Research done, build planned |
 | Router: chosen country or any location, visible failure, traffic proven through the tunnel | [#7](https://github.com/atb00ker/proton-pack/issues/7) | Planned |
 | Router never holds Proton credentials; own key plus API token only | [#7](https://github.com/atb00ker/proton-pack/issues/7), [#9](https://github.com/atb00ker/proton-pack/issues/9) | Planned |
 | Optional router rotation every N hours | [#7](https://github.com/atb00ker/proton-pack/issues/7), [#9](https://github.com/atb00ker/proton-pack/issues/9) (avoid the server just left) | Planned |
 | Current tunnel keeps working while the container is down | [#7](https://github.com/atb00ker/proton-pack/issues/7) | Planned |
 | Architecture decision recorded as an ADR | [ADR-005](../adr/005-protonvpn-container.md) | Done |
-| MIT license after checking third-party obligations | [#3](https://github.com/atb00ker/proton-pack/issues/3) | Planned |
+| MIT license after checking third-party obligations | [#3](https://github.com/atb00ker/proton-pack/issues/3) | Done |
 | Rich management UI, extra VPN features, other client platforms | none | Out of scope |
 | ProtonVPN as a ZTNET exit | ZTNET | Out of scope here |

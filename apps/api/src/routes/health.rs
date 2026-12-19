@@ -1,7 +1,8 @@
-//! Health routes: API info and liveness.
+//! Health routes: API info, liveness and readiness.
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use proton_pack_contracts::{HealthResponse, RootResponse};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -12,6 +13,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(root))
         .routes(routes!(health))
+        .routes(routes!(ready))
 }
 
 #[utoipa::path(
@@ -39,6 +41,33 @@ pub async fn health() -> Json<HealthResponse> {
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/health/ready",
+    tag = "health",
+    responses(
+        (status = OK, description = "Ready: the tunnel is off or carries traffic", body = HealthResponse),
+        (status = SERVICE_UNAVAILABLE, description = "The tunnel is on but not up yet, or down", body = HealthResponse)
+    )
+)]
+pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    let ready = state
+        .tunnel
+        .as_ref()
+        .is_none_or(|tunnel| tunnel.ready(crate::helpers::tasks::now()));
+    let (status, text) = if ready {
+        (StatusCode::OK, "ready")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not-ready")
+    };
+    (
+        status,
+        Json(HealthResponse {
+            status: text.to_owned(),
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -46,7 +75,7 @@ mod tests {
     use proton_pack_middleware::REQUEST_ID_HEADER;
     use serde_json::json;
 
-    use crate::helpers::testing::{app, get, send};
+    use crate::helpers::testing::{app, get, send, tunnel_app};
 
     #[tokio::test]
     async fn root_returns_api_info() {
@@ -63,6 +92,21 @@ mod tests {
         let response = get(app(), "/health").await;
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.body, json!({ "status": "healthy" }));
+    }
+
+    #[tokio::test]
+    async fn ready_without_a_tunnel() {
+        let response = get(app(), "/health/ready").await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.body, json!({ "status": "ready" }));
+    }
+
+    #[tokio::test]
+    async fn not_ready_until_the_tunnel_is_up() {
+        let (app, _driver) = tunnel_app(true);
+        let response = get(app, "/health/ready").await;
+        assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.body, json!({ "status": "not-ready" }));
     }
 
     #[tokio::test]

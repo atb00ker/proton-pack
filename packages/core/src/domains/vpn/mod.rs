@@ -5,7 +5,8 @@ pub mod ports;
 pub mod service;
 
 pub use crate::domains::vpn::entities::{
-    Catalog, Client, Country, Endpoint, Peer, Server, SessionState, Status, hash_token,
+    Catalog, Client, Country, Endpoint, Peer, Server, SessionState, Status, TUNNEL_ADDRESS,
+    TUNNEL_DNS, hash_token,
 };
 pub use crate::domains::vpn::ports::{ClientStore, VpnProvider};
-pub use crate::domains::vpn::service::{CERTIFICATE_RENEWAL_SECONDS, VpnService};
+pub use crate::domains::vpn::service::{CERTIFICATE_RENEWAL_SECONDS, VpnService, certificate_due};

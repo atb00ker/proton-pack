@@ -1,6 +1,6 @@
 # Container Deployment
 
-The [API image](../apps/api/Dockerfile) runs a static Rust server as UID and GID `10001`. The `scratch` image contains only `/server`, a CA bundle and the empty state directory `/var/lib/proton-pack`. It keeps no database: the Proton session and the registered clients live in files on a volume. A later release adds the WireGuard tunnel to the same container (`protonvpn`); this page grows with it.
+The [API image](../apps/api/Dockerfile) runs a static Rust server as UID and GID `10001`. The `scratch` image contains only `/server`, a CA bundle and the empty state directory `/var/lib/proton-pack`. It keeps no database: the Proton session, the registered clients and the tunnel key live in files on a volume. The same container (`protonvpn`) serves the router API, runs its own WireGuard tunnel for other containers, or both ([environment](./env.md)).
 
 ## Build and Run
 
@@ -51,13 +51,76 @@ curl --fail -X POST http://192.168.1.2:3000/v1/clients \
 
 The answer shows the client token once; the server keeps only its SHA-256 hash. The client then asks `GET /v1/peer` (optionally `?country=CH` and `&avoid=<server name>`) with that token and gets the endpoint, the server public key, its tunnel address and DNS. `DELETE /v1/clients/<name>` with the administrator token revokes a client. The interactive API reference is at `/ui`.
 
+## Tunnel for Other Containers
+
+With `PROTONPACK_TUNNEL=true` the container connects to Proton itself. Containers that use `network_mode: "service:protonvpn"` share its network and go out through the tunnel; the host and every other container keep their own routes. The Compose example below runs the tunnel with the router API off.
+
+```yaml
+services:
+  protonvpn:
+    image: proton-pack
+    user: "0:0"
+    read_only: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: 1
+    dns: [9.9.9.9]
+    environment:
+      ENVIRONMENT: production
+      PROTONPACK_SERVER: "false"
+      PROTONPACK_TUNNEL: "true"
+      PROTONPACK_COUNTRY: CH
+      PROTONPACK_ADMIN_TOKEN_FILE: /run/secrets/admin-token
+    volumes:
+      - /etc/proton-pack/admin-token:/run/secrets/admin-token:ro
+      - protonvpn-state:/var/lib/proton-pack
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  downloader:
+    image: example/downloader
+    network_mode: "service:protonvpn"
+    depends_on:
+      protonvpn:
+        condition: service_healthy
+
+volumes:
+  protonvpn-state:
+```
+
+The settings the tunnel needs, and why.
+
+| Setting | Why |
+| --- | --- |
+| `cap_add: [NET_ADMIN]` and `user: "0:0"` | Creating the WireGuard interface and its routes needs `NET_ADMIN`, which Docker grants only to root in the container. Without the tunnel, the image keeps running as UID `10001` |
+| `net.ipv4.conf.all.src_valid_mark: 1` | Lets replies to the tunnel's own marked packets through; the container cannot set it itself |
+| `dns` | A public resolver, reached through the tunnel once it is up. Proton's resolver `10.2.0.1` answers only inside the tunnel, so the first sign-in and server list could not resolve Proton's API with it |
+| `condition: service_healthy` | The health check (`/server health`, built into the image) passes only while handshakes are fresh, so joined containers start once traffic flows through Proton |
+
+The host needs the WireGuard kernel module (Linux 5.6 and later include it). The interface is `proton0` with the address `10.2.0.2/32`; all traffic but WireGuard's own packets goes into it, except the networks in `PROTONPACK_LOCAL_NETWORKS`, which keep the published API reachable from the LAN. Keep IPv6 off on the container's network (Docker's default): Proton hands out IPv4 addresses only.
+
+Run `docker exec -it protonvpn /server login` once, as for the router API. The tunnel connects within 15 seconds of a valid session and moves to another server in the same country when handshakes stop for three minutes. Once it was up, a dead server holds traffic instead of sending it around the tunnel, and stopping the container keeps the interface in the shared network, so joined containers lose their connection rather than leak. Before the first connection, traffic of the container itself goes out directly; the health check keeps joined containers from starting in that window.
+
+Check or switch the tunnel with the administrator token.
+
+```bash
+TOKEN="$(sudo cat /etc/proton-pack/admin-token)"
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:3000/v1/tunnel
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"country":"DE"}' http://127.0.0.1:3000/v1/tunnel
+```
+
+`state` is `connecting`, `up` or `down`; `error` says why the last attempt failed. A country without servers is refused and the tunnel stays where it was. `{"country":null}` picks the best server anywhere. The choice lasts until the container restarts; `PROTONPACK_COUNTRY` sets the startup country.
+
 ## Health Checks
 
-Probe the server from the host. The runtime image has no shell or HTTP client.
+Probe the server from the host, or run the built-in check in the container. The runtime image has no shell or HTTP client.
 
 | Probe | Path |
 | --- | --- |
 | Liveness | `GET /health` |
+| Readiness (tunnel up, or tunnel off) | `GET /health/ready`, or `docker exec protonvpn /server health` (the image's `HEALTHCHECK`) |
 | Proton session and server list | `GET /v1/status` with a client token |
+| Tunnel state and traffic | `GET /v1/tunnel` with the administrator token |
 
 On `SIGTERM` the server stops accepting connections and finishes in-flight requests.

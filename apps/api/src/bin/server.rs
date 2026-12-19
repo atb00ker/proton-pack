@@ -1,10 +1,10 @@
-//! The `protonvpn` container entry point: `server` runs the router API, `server login` signs in
-//! to Proton interactively.
+//! The `protonvpn` container entry point: `server` runs the router API and the tunnel,
+//! `server login` signs in to Proton interactively, `server health` is the health check.
 
 use std::process::ExitCode;
 
 use proton_pack_api::helpers::bootstrap::ApiContext;
-use proton_pack_api::helpers::{login, tasks};
+use proton_pack_api::helpers::{login, probe, tasks};
 use proton_pack_core::BoxError;
 use tokio::net::TcpListener;
 
@@ -14,7 +14,8 @@ async fn main() -> Result<ExitCode, BoxError> {
     match (args.next(), args.next()) {
         (None, None) => Ok(run().await),
         (Some(command), None) if command == "login" => Ok(login::run().await),
-        _ => Err("usage: server [login]".into()),
+        (Some(command), None) if command == "health" => Ok(probe::run().await),
+        _ => Err("usage: server [login | health]".into()),
     }
 }
 
@@ -43,7 +44,12 @@ async fn run() -> ExitCode {
 }
 
 async fn serve(context: ApiContext) -> Result<(), BoxError> {
-    let ApiContext { config, app, vpn } = context;
+    let ApiContext {
+        config,
+        app,
+        vpn,
+        tunnel,
+    } = context;
     let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
     tracing::info!(
         host = config.host,
@@ -53,11 +59,17 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
     );
 
     let maintenance = tokio::spawn(tasks::maintain(vpn, config.refresh_interval));
+    let watcher = tunnel.map(|tunnel| tokio::spawn(tasks::watch(tunnel)));
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())
         .await?;
 
+    // The interface stays: containers that joined this network keep a tunnel that holds
+    // their traffic instead of a route around it.
     maintenance.abort();
+    if let Some(watcher) = watcher {
+        watcher.abort();
+    }
     tracing::info!("api.server.stopped");
     Ok(())
 }
