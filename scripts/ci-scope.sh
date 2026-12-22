@@ -17,7 +17,7 @@ classify() (
   rust=false lint=false image=false openwrt=false
   while IFS= read -r -d '' path; do
     case "$path" in
-      *.md|*.json|*.mjs) lint=true ;;
+      *.md|biome.json|.vscode/*.json) lint=true ;;
       apps/api/Dockerfile|.dockerignore|apps/api/src/bin/*|\
       Cargo.lock|Cargo.toml|rust-toolchain.toml|apps/api/Cargo.toml|packages/*/Cargo.toml)
         rust=true image=true ;;

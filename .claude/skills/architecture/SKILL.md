@@ -31,7 +31,7 @@ Dependencies point inward: adapters depend on the domain, never the reverse. See
 
 Adapters that talk to the outside world (the Proton API, WireGuard, files in the state volume) get their own crate under `packages/` that implements a core port, and are wired in the composition root.
 
-`boundaries.config.mjs` encodes these rules; `make boundaries` checks them against `cargo metadata`. Read each rule's `comment` when unsure.
+`boundaries.config.mjs` encodes these rules; `pnpm boundaries` checks them against `cargo metadata`. Read each rule's `comment` when unsure.
 
 ## Logging Port
 
@@ -56,5 +56,5 @@ Infrastructure failures use `DomainError::internal("<dotted.key>", error)` and b
 ## Verification
 
 ```bash
-make boundaries
+pnpm boundaries
 ```

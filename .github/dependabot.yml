@@ -5,7 +5,7 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 3
+      default-days: 7
     groups:
       dev-dependencies:
         dependency-type: development
@@ -15,7 +15,7 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 3
+      default-days: 7
     groups:
       rust-dependencies:
         patterns:
@@ -25,3 +25,11 @@ updates:
     directory: /
     schedule:
       interval: monthly
+
+  # Image digests: the API's Dockerfile.
+  - package-ecosystem: docker
+    directory: /apps/api
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7

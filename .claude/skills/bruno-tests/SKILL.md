@@ -70,7 +70,7 @@ Put helpers under `apps/api/tests/bruno/lib/` and require them from the collecti
 ## Running
 
 ```bash
-make test-bruno
+bash scripts/test-bruno.sh
 ```
 
 `scripts/test-bruno.sh` reuses a listening API or starts one with `apps/api/.env.local` and stops it afterwards. Verify the target is isolated before running. For startup failures read `apps/api/tests/bruno/.run/api.log`, then rerun the affected requests.

@@ -1,4 +1,4 @@
-.PHONY: help install update update-latest setup dev test test-bruno test-openwrt lint format type-check boundaries check ci build clean
+.PHONY: help install update update-latest setup dev test test-openwrt audit check build clean
 
 .DEFAULT_GOAL := help
 
@@ -7,17 +7,12 @@ help:
 	@echo "  install        Install pnpm and Cargo dependencies"
 	@echo "  update         Update dependencies within semver ranges"
 	@echo "  update-latest  Update pnpm dependencies to latest stable (Cargo: see README)"
-	@echo "  setup          Install and copy the API env file"
+	@echo "  setup          Install, copy env, write an administrator token"
 	@echo "  dev            Run the API (:3000), restarting on change when watchexec is installed"
 	@echo "  test           Rust unit tests"
-	@echo "  test-bruno     Bruno API tests (starts the API if needed)"
 	@echo "  test-openwrt   shellcheck and tests of the OpenWrt script (needs shellcheck, jq)"
-	@echo "  lint           rustfmt, clippy, Rust import paths, Biome, markdownlint"
-	@echo "  format         Auto-fix formatting and lint"
-	@echo "  type-check     cargo check across the workspace"
-	@echo "  boundaries     Enforce crate dependency rules"
-	@echo "  check          format + lint + type-check + test + boundaries"
-	@echo "  ci             check without writes"
+	@echo "  audit          Dependency advisories, licenses, and sources (needs cargo-deny and the network)"
+	@echo "  check          Format, lint, type-check, test, and check dependency boundaries"
 	@echo "  build          Release API binary"
 	@echo "  clean          Wipe build output and dependencies"
 
@@ -44,36 +39,26 @@ dev:
 test:
 	cargo test --workspace
 
-test-bruno:
-	bash scripts/test-bruno.sh
-
 test-openwrt:
 	shellcheck -s sh apps/openwrt/files/proton-pack apps/openwrt/files/proton-pack.defaults apps/openwrt/tests/bin/*
 	shellcheck -s sh -e SC2034,SC2317 apps/openwrt/files/proton-pack.init
 	shellcheck apps/openwrt/tests/run.sh
 	bash apps/openwrt/tests/run.sh
 
-lint:
-	cargo fmt --all --check
-	cargo clippy --workspace --all-targets --all-features -- -D warnings
-	bash scripts/lint-rust-imports.sh
-	pnpm check:all
-	pnpm check:markdown
-
-format:
+check:
 	cargo fmt --all
 	pnpm check:fix:all
 	pnpm check:markdown:fix
-
-type-check:
-	cargo check --workspace --all-targets --all-features
-
-boundaries:
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
+	bash scripts/lint-rust-imports.sh
+	$(MAKE) --no-print-directory test
 	pnpm boundaries
 
-check: format lint type-check test boundaries
-
-ci: lint type-check test boundaries
+# The Security workflow runs the same checks; `deny.toml` holds the rules.
+audit:
+	@command -v cargo-deny >/dev/null || (echo "Install cargo-deny first: cargo install --locked cargo-deny" && false)
+	cargo deny --all-features check
+	pnpm audit --prod
 
 build:
 	cargo build --release -p proton-pack-api
