@@ -34,6 +34,16 @@ pub const SECOND_FACTOR_REQUIRED: i64 = 9100;
 pub const WRONG_PASSWORD: i64 = 8002;
 
 impl ProtonError {
+    /// True when the same request may work later: no answer, an unreadable one, a server error
+    /// or a rate limit.
+    pub fn is_temporary(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            Self::Api { status, .. } => *status == 429 || *status >= 500,
+            _ => false,
+        }
+    }
+
     /// A sentence an operator can act on, without secrets.
     pub fn explain(&self) -> String {
         match self {

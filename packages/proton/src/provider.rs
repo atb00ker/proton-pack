@@ -82,21 +82,29 @@ impl ProtonProvider {
         }
 
         let renewed = self.renew(&session).await?;
-        renewed.save(&self.path)?;
+        // Proton accepts a refresh token once, so keep the new one even when saving fails.
         *guard = Some(renewed.clone());
         self.set_state(SessionState::Active);
+        renewed.save(&self.path)?;
         tracing::info!("proton.session.renewed");
         self.send(&renewed, method, path, body).await
     }
 
-    /// New tokens from the refresh token, or from signing in again when that is configured.
+    /// New tokens from the refresh token, or from signing in again when that is configured. The
+    /// session expires only when Proton refuses it, not when Proton cannot be reached.
     async fn renew(&self, session: &Session) -> Result<Session, ProtonError> {
         let error = match refresh(&self.api, session).await {
             Ok(renewed) => return Ok(renewed),
             Err(error) => error,
         };
         tracing::warn!(reason = %error, "proton.session.refresh.failed");
+        if error.is_temporary() {
+            return Err(error);
+        }
         self.sign_in_again().await.map_err(|error| {
+            if error.is_temporary() {
+                return error;
+            }
             self.set_state(SessionState::Expired);
             tracing::warn!(reason = %error, "proton.session.expired");
             ProtonError::Unauthorized
@@ -287,7 +295,81 @@ impl VpnProvider for ProtonProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
     use super::*;
+    use crate::api::ApiConfig;
+
+    /// Answers one request per entry with that status and body, then stops listening.
+    fn proton(answers: Vec<(&'static str, &'static str)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().expect("connection");
+                let mut request = [0u8; 8192];
+                let _ = stream.read(&mut request).expect("request");
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("response");
+            }
+        });
+        format!("http://{address}")
+    }
+
+    fn provider(name: &str, base_url: String) -> ProtonProvider {
+        let path = std::env::temp_dir().join(format!("proton-pack-{name}-{}", std::process::id()));
+        Session {
+            uid: "uid".to_owned(),
+            access_token: "access".to_owned(),
+            refresh_token: "refresh".to_owned(),
+        }
+        .save(&path)
+        .expect("saved");
+        let api = ProtonApi::new(ApiConfig {
+            base_url,
+            app_version: "test".to_owned(),
+            user_agent: "test".to_owned(),
+        })
+        .expect("client");
+        let provider = ProtonProvider::new(api, path.clone(), None).expect("provider");
+        std::fs::remove_file(path).expect("cleanup");
+        provider
+    }
+
+    #[tokio::test]
+    async fn keeps_the_session_when_proton_is_down_during_a_refresh() {
+        let provider = provider(
+            "down",
+            proton(vec![
+                ("401 Unauthorized", "{}"),
+                ("503 Service Unavailable", "{}"),
+            ]),
+        );
+        let error = provider.catalog().await.expect_err("refresh fails");
+        assert!(!error.to_string().contains("no longer accepts"), "{error}");
+        assert_eq!(provider.session(), SessionState::Active);
+    }
+
+    #[tokio::test]
+    async fn expires_the_session_when_proton_refuses_the_refresh_token() {
+        let provider = provider(
+            "refused",
+            proton(vec![
+                ("401 Unauthorized", "{}"),
+                (
+                    "422 Unprocessable Entity",
+                    r#"{"Code":10013,"Error":"Invalid refresh token"}"#,
+                ),
+            ]),
+        );
+        provider.catalog().await.expect_err("refresh refused");
+        assert_eq!(provider.session(), SessionState::Expired);
+    }
 
     #[test]
     fn maps_logical_servers() {
