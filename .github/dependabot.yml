@@ -20,6 +20,10 @@ updates:
       rust-dependencies:
         patterns:
           - "*"
+    ignore:
+      # netlink-packet-core 1 needs netlink-packet-route 1, which has only release candidates.
+      - dependency-name: netlink-packet-core
+        update-types: [version-update:semver-major]
 
   - package-ecosystem: github-actions
     directory: /
