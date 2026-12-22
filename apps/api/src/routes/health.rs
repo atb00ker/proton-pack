@@ -75,7 +75,7 @@ mod tests {
     use proton_pack_middleware::REQUEST_ID_HEADER;
     use serde_json::json;
 
-    use crate::helpers::testing::{app, get, send, tunnel_app};
+    use crate::helpers::testing::{app, call, get, send, tunnel_app};
 
     #[tokio::test]
     async fn root_returns_api_info() {
@@ -126,6 +126,15 @@ mod tests {
         assert_eq!(response.status, StatusCode::NOT_FOUND);
         assert_eq!(response.body["error"], "Not found");
         assert_eq!(response.body["code"], "NOT_FOUND");
+        assert!(response.body["requestId"].is_string());
+    }
+
+    #[tokio::test]
+    async fn other_methods_return_the_error_envelope() {
+        let response = call(app(), "POST", "/health", None, None).await;
+        assert_eq!(response.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers["allow"], "GET,HEAD");
+        assert_eq!(response.body["code"], "METHOD_NOT_ALLOWED");
         assert!(response.body["requestId"].is_string());
     }
 }

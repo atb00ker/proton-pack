@@ -22,7 +22,7 @@ Dependencies point inward: adapters depend on the domain, never the reverse. See
 | --- | --- | --- |
 | `packages/core` (`proton-pack-core`) | Entities, services, ports, `DomainError`, shared types | `axum`, `utoipa`, `tower*`, `hyper`, contracts, middleware, logger, apps |
 | `packages/contracts` (`proton-pack-contracts`) | Request/response DTOs, OpenAPI schemas | core, apps, middleware, `axum` |
-| `packages/middleware` (`proton-pack-middleware`) | Security headers, error handler, request id, request logger, `JsonBody` | apps |
+| `packages/middleware` (`proton-pack-middleware`) | Security headers, error handler, request id, request logger, panic handler, `JsonBody`, `PathParams`, `QueryParams` | apps |
 | `packages/logger` (`proton-pack-logger`) | tracing subscriber setup | apps, contracts, middleware, `axum` |
 | `packages/proton` (`proton-pack-proton`) | Proton API client, implements `VpnProvider` | apps, contracts, middleware, logger, `axum`, `utoipa` |
 | `packages/state` (`proton-pack-state`) | Files in the state directory, implements `ClientStore` and `TunnelKeyStore` | apps, contracts, middleware, logger, proton, wireguard, `axum`, `utoipa` |
