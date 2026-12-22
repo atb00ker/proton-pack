@@ -2,7 +2,7 @@
 
 `make setup` copies `apps/api/.env.sample` to `apps/api/.env.local` when the target is missing.
 
-Rust binaries read the process environment only. `scripts/with-env.sh <file> <command>` loads a file first (variables already set in the shell win), which is how `make dev` and `make test-bruno` use `apps/api/.env.local`.
+Rust binaries read the process environment only. `scripts/with-env.sh <file> <command>` loads a file first (variables already set in the shell win), which is how `make dev` and `bash scripts/test-bruno.sh` use `apps/api/.env.local`.
 
 Invalid or missing variables stop the process with a dotted key and every offending name, for example `api.config.env.invalid ENVIRONMENT, PORT`.
 

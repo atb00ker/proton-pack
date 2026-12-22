@@ -37,15 +37,13 @@ The OpenAPI document is at <http://localhost:3000/doc> and Swagger UI at <http:/
 | `make setup` | Install and copy the API env file |
 | `make dev` | Run the API |
 | `make test` | Rust unit tests |
-| `make test-bruno` | Bruno API tests |
-| `make lint` | rustfmt, Clippy, Rust import paths, Biome, markdownlint |
-| `make format` | Auto-fix lint and format |
-| `make type-check` | `cargo check` across the workspace |
-| `make boundaries` | Enforce crate dependency rules |
-| `make check` | format + lint + type-check + test + boundaries |
-| `make ci` | Same checks without writes |
+| `make test-openwrt` | shellcheck and tests of the OpenWrt script |
+| `make audit` | Dependency advisories, licenses, and sources |
+| `make check` | Format, lint, type-check, test, and check dependency boundaries |
 | `make build` | Release API binary |
 | `make clean` | Wipe build output and dependencies |
+
+`bash scripts/test-bruno.sh` runs the Bruno API tests.
 
 After `make update` or `make update-latest`, run `make check` to catch breaking changes.
 
@@ -81,6 +79,7 @@ See [docs/env.md](./docs/env.md) for the full reference.
 - **Product**: [idea](./docs/product/idea.md), [requirements](./docs/product/requirements.md) and [coverage](./docs/product/coverage.md)
 - **Design**: [ADR-005](./docs/adr/005-protonvpn-container.md), one `protonvpn` container for the router API and the tunnel
 - **Environment variables**: [docs/env.md](./docs/env.md)
+- **Dependency updates**: [docs/dependency-updates.md](./docs/dependency-updates.md)
 - **OpenAPI / Swagger**: [docs/openapi.md](./docs/openapi.md)
 - [Deploy the container](./docs/deployment-container.md)
 - **Shared conventions** (what flows from the template to other repos, and how): [docs/template/README.md](https://github.com/atb00ker/template-rust-init/blob/main/docs/template/README.md)

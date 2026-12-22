@@ -56,6 +56,9 @@ mkdir -p apps/openwrt/files
 touch apps/openwrt/files/proton-pack
 commit
 expect push "$(git rev-parse HEAD^)" 'false false false true'
+touch boundaries.config.mjs
+commit
+expect push "$(git rev-parse HEAD^)" "$full"
 touch unknown
 commit
 expect push "$(git rev-parse HEAD^)" "$full"

@@ -40,7 +40,7 @@ flowchart TB
 - **`apps/api`**: HTTP adapter and composition root. It parses the environment, wires adapters into services, maps requests to services, and lets middleware translate domain errors to HTTP responses.
 - Adapters for the Proton API, WireGuard and the state volume each get a crate under `packages/` that implements a core port.
 
-The rules are enforced by Cargo (a crate only sees what its `Cargo.toml` lists) and by `make boundaries`, which checks that those lists never cross a forbidden edge.
+The rules are enforced by Cargo (a crate only sees what its `Cargo.toml` lists) and by `pnpm boundaries`, which checks that those lists never cross a forbidden edge.
 
 ### How to Add a Domain End to End
 

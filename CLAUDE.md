@@ -15,7 +15,7 @@ Proton Pack is one `protonvpn` container (Rust, axum) that holds the Proton sess
 | HTTP and shared types | [API response patterns](.claude/skills/api-response-patterns/SKILL.md), [contracts](docs/adr/004-contracts.md), [OpenAPI](docs/openapi.md) and [Bruno tests](.claude/skills/bruno-tests/SKILL.md) |
 | Container and runtime | [Container runtime](.claude/rules/homelab.md), [container deployment](docs/deployment-container.md) and [environment variables](docs/env.md) |
 | Logs and errors | [Structured logging](.claude/rules/structured-logging.md) and [error messages](.claude/skills/dotted-error-messages/SKILL.md) |
-| Maintenance | [Version files](.claude/skills/version-bump/SKILL.md) and [template conventions](https://github.com/atb00ker/template-rust-init/blob/main/docs/template/README.md) |
+| Maintenance | [Version files](.claude/skills/version-bump/SKILL.md), [dependency updates](docs/dependency-updates.md) and [template conventions](https://github.com/atb00ker/template-rust-init/blob/main/docs/template/README.md) |
 
 The [package map](README.md#package-map) describes the checkout. Read applicable [path rules](.claude/rules/) for the files you touch. The API uses port 3000 by default.
 
@@ -26,11 +26,12 @@ Select checks using [DotMCP's verification guidance](https://github.com/atb00ker
 | Change | Commands |
 | --- | --- |
 | Markdown, rules or skills | `pnpm check:markdown` and `pnpm exec markdownlint ".claude/**/*.md"` for hidden instructions. Verify changed links and examples. |
-| Rust | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `bash scripts/lint-rust-imports.sh`, `cargo test --workspace`, `make boundaries` |
+| Rust | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `bash scripts/lint-rust-imports.sh`, `cargo test --workspace`, `pnpm boundaries` |
 | JSON or scripts | `pnpm check:all`, and `bash scripts/test-ci-scope.sh` after changing the CI scope |
-| API behavior | `make test-bruno` builds and starts the API when nothing listens on port 3000 |
+| API behavior | `bash scripts/test-bruno.sh` builds and starts the API when nothing listens on port 3000 |
+| OpenWrt package | `make test-openwrt` (needs shellcheck and jq) |
 | Container | `docker build -f apps/api/Dockerfile .`, then run it and probe `/health` |
-| Integrated workspace or dependency changes | `make check` formats files, runs lint, type checks, tests and boundaries |
+| Integrated workspace or dependency changes | `make check` formats files, runs lint, type checks, tests and boundaries. After a dependency change, `make audit` checks advisories, licenses and sources against [`deny.toml`](deny.toml); the Security workflow runs it too. |
 
 Use `make help` to discover targets in this checkout.
 
