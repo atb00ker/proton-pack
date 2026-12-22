@@ -2151,6 +2151,8 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "proton-pack-contracts",
  "proton-pack-core",
  "proton-pack-logger",

@@ -6,7 +6,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use proton_pack_contracts::ErrorResponse;
 use proton_pack_core::{Client, DomainError, hash_token};
 use proton_pack_middleware::HttpError;
 
@@ -45,13 +44,11 @@ pub struct Unauthorized;
 
 impl From<Unauthorized> for HttpError {
     fn from(_: Unauthorized) -> Self {
-        Self::Status {
-            status: StatusCode::UNAUTHORIZED,
-            body: Box::new(ErrorResponse::new(
-                "A valid token is required.",
-                "UNAUTHORIZED",
-            )),
-        }
+        Self::status(
+            StatusCode::UNAUTHORIZED,
+            "A valid token is required.",
+            "UNAUTHORIZED",
+        )
     }
 }
 

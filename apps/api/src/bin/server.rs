@@ -4,6 +4,7 @@
 use std::process::ExitCode;
 
 use proton_pack_api::helpers::bootstrap::ApiContext;
+use proton_pack_api::helpers::serve::{Limits, serve as serve_app};
 use proton_pack_api::helpers::{login, probe, tasks};
 use proton_pack_core::BoxError;
 use tokio::net::TcpListener;
@@ -60,9 +61,7 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
 
     let maintenance = tokio::spawn(tasks::maintain(vpn, config.refresh_interval));
     let watcher = tunnel.map(|tunnel| tokio::spawn(tasks::watch(tunnel)));
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    serve_app(listener, app, Limits::default(), shutdown()).await?;
 
     // The interface stays: containers that joined this network keep a tunnel that holds
     // their traffic instead of a route around it.
