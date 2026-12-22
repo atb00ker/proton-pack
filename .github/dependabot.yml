@@ -25,6 +25,8 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7
 
   # Image digests: the API's Dockerfile.
   - package-ecosystem: docker
