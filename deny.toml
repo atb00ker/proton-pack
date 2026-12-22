@@ -1,0 +1,46 @@
+# Dependency policy for `cargo deny` (`make audit`, the Security workflow).
+
+[advisories]
+# Vulnerabilities and unsound crates always fail. An unmaintained crate fails only as a direct
+# dependency: transitive ones wait on their parent crate.
+unmaintained = "workspace"
+yanked = "deny"
+# Each entry needs a reason and a review date: { id = "RUSTSEC-0000-0000", reason = "..." }.
+# All three come through `pgp`, which `packages/proton` uses only to verify the signature of
+# Proton's public sign-in modulus: no private key or other secret reaches this code.
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 (Marvin): timing of private key operations, and Proton Pack makes none with it; no fixed release is allowed by pgp 0.22. Review 2027-03-20 or when pgp moves to rsa 0.10" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5: constant-time issues, on public data only here; pgp 0.22's curve crates allow no fixed release. Review 2027-03-20 or when pgp moves to them" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 uses the AVX-512 backend only when built with nightly; Proton Pack builds on stable. Review 2027-03-20 or when pgp moves to curve25519-dalek 5" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+# Permissive licenses only, plus the CA bundle's data license (CDLA). BSD-2-Clause covers the
+# netlink route tables of `packages/wireguard`, bzip2-1.0.6 the decompressor inside `pgp`.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+
+# The workspace crates are unpublished and carry the project's own license.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []
