@@ -12,7 +12,10 @@ use std::sync::Arc;
 use axum::Router;
 use axum::middleware::{from_fn, map_response};
 use proton_pack_core::{TunnelService, VpnService, hash_token};
-use proton_pack_middleware::{deadline, not_found, request_id, request_logger, security_headers};
+use proton_pack_middleware::{
+    catch_panics, deadline, method_not_allowed, not_found, request_id, request_logger,
+    security_headers,
+};
 
 pub use crate::config::{AppConfig, AppState};
 
@@ -43,9 +46,11 @@ pub fn create_app(dependencies: AppDependencies) -> Router {
     // `layer` wraps everything added before it, so the last layer is the outermost.
     router
         .merge(routes::docs::router(openapi))
+        .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .layer(map_response(helpers::auth::challenge))
         .layer(from_fn(deadline))
+        .layer(catch_panics())
         .layer(from_fn(request_logger))
         .layer(from_fn(request_id))
         .layer(from_fn(security_headers))

@@ -1,8 +1,9 @@
 //! Request extractors that fail with the shared error body instead of axum's plain text.
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, Request};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use proton_pack_core::DomainError;
 use serde::de::DeserializeOwned;
 
@@ -28,6 +29,53 @@ where
     }
 }
 
+/// Path parameters. Use instead of `axum::extract::Path` so an id that does not parse gets a `400`
+/// with `code: VALIDATION_ERROR`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PathParams<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for PathParams<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = HttpError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(rejection) if rejection.status().is_server_error() => Err(HttpError::Domain(
+                DomainError::internal("middleware.path.mismatched", rejection.body_text()),
+            )),
+            Err(rejection) => Err(HttpError::Domain(DomainError::validation(
+                rejection.body_text(),
+            ))),
+        }
+    }
+}
+
+/// Query string. Use instead of `axum::extract::Query` so a value that does not parse gets a `400`
+/// with `code: VALIDATION_ERROR`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueryParams<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for QueryParams<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = HttpError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(rejection) => Err(HttpError::Domain(DomainError::validation(
+                rejection.body_text(),
+            ))),
+        }
+    }
+}
+
 fn reject(rejection: &JsonRejection) -> HttpError {
     match rejection.status() {
         StatusCode::PAYLOAD_TOO_LARGE => HttpError::status(
@@ -48,7 +96,7 @@ fn reject(rejection: &JsonRejection) -> HttpError {
 mod tests {
     use axum::Router;
     use axum::body::Body;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use http_body_util::BodyExt;
     use serde::Deserialize;
     use tower::ServiceExt;
@@ -80,6 +128,47 @@ mod tests {
             .expect("body")
             .to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[derive(Deserialize)]
+    struct Page {
+        limit: u32,
+    }
+
+    #[tokio::test]
+    async fn rejects_path_and_query_values_as_validation_errors() {
+        let app = Router::new()
+            .route(
+                "/items/{id}",
+                get(|PathParams(id): PathParams<u32>| async move { id.to_string() }),
+            )
+            .route(
+                "/items",
+                get(|QueryParams(page): QueryParams<Page>| async move { page.limit.to_string() }),
+            );
+        for (uri, expected) in [
+            ("/items/7", StatusCode::OK),
+            ("/items/seven", StatusCode::BAD_REQUEST),
+            ("/items?limit=7", StatusCode::OK),
+            ("/items?limit=seven", StatusCode::BAD_REQUEST),
+        ] {
+            let request = Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request");
+            let response = app.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), expected, "{uri}");
+            if expected == StatusCode::BAD_REQUEST {
+                let bytes = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("body")
+                    .to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+                assert_eq!(body["code"], "VALIDATION_ERROR", "{uri}");
+            }
+        }
     }
 
     #[tokio::test]

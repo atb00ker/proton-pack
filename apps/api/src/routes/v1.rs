@@ -2,13 +2,13 @@
 //! own token. Keep it on the LAN.
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use proton_pack_contracts::{
     CountryResponse, DetailsResponse, ErrorResponse, ListResponse, PeerQuery, PeerResponse,
     RegisterClientRequest, RegisteredClient, StatusResponse,
 };
-use proton_pack_middleware::{HttpError, JsonBody};
+use proton_pack_middleware::{HttpError, JsonBody, PathParams, QueryParams};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -64,6 +64,7 @@ pub async fn register(
     security(("admin" = [])),
     responses(
         (status = NO_CONTENT, description = "Removed"),
+        (status = BAD_REQUEST, description = "Malformed name", body = ErrorResponse),
         (status = UNAUTHORIZED, description = "Missing or wrong administrator token", body = ErrorResponse),
         (status = NOT_FOUND, description = "No such client", body = ErrorResponse)
     )
@@ -71,7 +72,7 @@ pub async fn register(
 pub async fn remove(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(name): Path<String>,
+    PathParams(name): PathParams<String>,
 ) -> Result<StatusCode, HttpError> {
     admin(&state, &headers)?;
     state.vpn.remove(&name)?;
@@ -87,6 +88,7 @@ pub async fn remove(
     security(("client" = [])),
     responses(
         (status = OK, description = "A peer for the country, or the best server", body = DetailsResponse<PeerResponse>),
+        (status = BAD_REQUEST, description = "Malformed query string", body = ErrorResponse),
         (status = UNAUTHORIZED, description = "Missing or unknown client token", body = ErrorResponse),
         (status = UNPROCESSABLE_ENTITY, description = "`UNKNOWN_COUNTRY`, `NO_SERVER_AVAILABLE`, `NOT_LOGGED_IN`, `SESSION_EXPIRED`, `PROTON_REFUSED` or `PROTON_UNREACHABLE`", body = ErrorResponse)
     )
@@ -94,7 +96,7 @@ pub async fn remove(
 pub async fn peer(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<PeerQuery>,
+    QueryParams(query): QueryParams<PeerQuery>,
 ) -> Result<Json<DetailsResponse<PeerResponse>>, HttpError> {
     let client = client(&state, &headers)?;
     let peer = state
@@ -323,6 +325,19 @@ mod tests {
         assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(response.body["code"], "SESSION_EXPIRED");
         assert!(!response.body.to_string().contains(&token));
+    }
+
+    #[tokio::test]
+    async fn malformed_path_and_query_values_return_the_error_envelope() {
+        for (method, uri) in [
+            ("DELETE", "/v1/clients/%FF"),
+            ("GET", "/v1/peer?country=CH&country=DE"),
+        ] {
+            let response = call(app(), method, uri, Some(ADMIN_TOKEN), None).await;
+            assert_eq!(response.status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(response.body["code"], "VALIDATION_ERROR", "{uri}");
+            assert!(response.body["requestId"].is_string(), "{uri}");
+        }
     }
 
     #[tokio::test]

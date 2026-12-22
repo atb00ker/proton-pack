@@ -18,9 +18,9 @@ Both endpoints are public (no token required).
 
    ```rust
    use axum::Json;
-   use axum::extract::{Path, State};
+   use axum::extract::State;
    use proton_pack_contracts::{DetailsResponse, WidgetDto};
-   use proton_pack_middleware::HttpError;
+   use proton_pack_middleware::{HttpError, PathParams};
    use utoipa_axum::router::OpenApiRouter;
    use utoipa_axum::routes;
 
@@ -42,7 +42,7 @@ Both endpoints are public (no token required).
    )]
    pub async fn get(
        State(state): State<AppState>,
-       Path(widget_id): Path<String>,
+       PathParams(widget_id): PathParams<String>,
    ) -> Result<Json<DetailsResponse<WidgetDto>>, HttpError> {
        let widget = state.widgets.get(&widget_id).await?;
        Ok(Json(DetailsResponse { data: widget.into() }))

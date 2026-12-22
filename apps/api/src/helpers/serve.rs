@@ -21,6 +21,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tower::ServiceExt;
 
 /// Connection limits of [`serve`].
@@ -31,6 +32,8 @@ pub struct Limits {
     pub header_read: Duration,
     /// Open connections at once. Accepting waits while the server is full.
     pub connections: usize,
+    /// Time open requests have to finish once the server is asked to stop.
+    pub shutdown: Duration,
 }
 
 impl Default for Limits {
@@ -38,11 +41,16 @@ impl Default for Limits {
         Self {
             header_read: Duration::from_secs(10),
             connections: 1024,
+            // Below the 10 seconds `docker stop` waits before it kills the process.
+            shutdown: Duration::from_secs(8),
         }
     }
 }
 
-/// Serves `app` on `listener` until `shutdown` resolves, then waits for open requests to finish.
+/// Serves `app` on `listener` until `shutdown` resolves, then gives open requests
+/// [`Limits::shutdown`] to finish and drops the rest, so a stuck request or a slow client cannot
+/// keep the process alive.
+///
 /// Each request carries its peer as `ConnectInfo<SocketAddr>`.
 pub async fn serve(
     listener: TcpListener,
@@ -56,6 +64,7 @@ pub async fn serve(
         .header_read_timeout(limits.header_read);
     let slots = Arc::new(Semaphore::new(limits.connections));
     let graceful = GracefulShutdown::new();
+    let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
 
     loop {
@@ -84,7 +93,9 @@ pub async fn serve(
         });
         let service = TowerToHyperService::new(service);
         let connection = graceful.watch(builder.serve_connection(TokioIo::new(stream), service));
-        tokio::spawn(async move {
+        // The set keeps finished tasks until they are joined.
+        while connections.try_join_next().is_some() {}
+        connections.spawn(async move {
             if let Err(error) = connection.await {
                 tracing::debug!(error = %error, "api.server.connection.closed");
             }
@@ -93,8 +104,19 @@ pub async fn serve(
     }
 
     drop(listener);
-    graceful.shutdown().await;
+    drain(graceful, connections, limits.shutdown).await;
     Ok(())
+}
+
+/// Waits up to `limit` for open requests, then closes their connections.
+async fn drain(graceful: GracefulShutdown, mut connections: JoinSet<()>, limit: Duration) {
+    if tokio::time::timeout(limit, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("api.server.shutdown.requests-dropped");
+        connections.shutdown().await;
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +177,42 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut rest)).await;
         assert!(read.is_ok(), "the server kept the slow connection open");
         assert!(get_root(address).await.starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
+    async fn stops_while_a_request_never_finishes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (entered, running) = oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let app = Router::new().route(
+            "/",
+            get(move || async move {
+                if let Some(entered) = entered.lock().expect("lock").take() {
+                    let _ = entered.send(());
+                }
+                std::future::pending::<()>().await;
+            }),
+        );
+        let (stop, stopped) = oneshot::channel::<()>();
+        let limits = Limits {
+            shutdown: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let server = tokio::spawn(serve(listener, app, limits, async {
+            let _ = stopped.await;
+        }));
+
+        let request = tokio::spawn(get_root(address));
+        running.await.expect("the request reached its handler");
+        stop.send(()).expect("server is running");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server kept waiting for the request")
+            .expect("task")
+            .expect("served");
+        assert_eq!(request.await.expect("task"), "");
     }
 
     #[tokio::test]
