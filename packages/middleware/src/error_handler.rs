@@ -29,8 +29,18 @@ pub enum HttpError {
     /// A transport-level rejection (for example an oversized body) with a ready-made body.
     Status {
         status: StatusCode,
+        /// Boxed to keep every handler's `Result` small.
         body: Box<ErrorResponse>,
     },
+}
+
+impl HttpError {
+    pub fn status(status: StatusCode, message: &str, code: &str) -> Self {
+        Self::Status {
+            status,
+            body: Box::new(ErrorResponse::new(message, code)),
+        }
+    }
 }
 
 impl From<DomainError> for HttpError {
@@ -43,7 +53,7 @@ impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         let (status, mut body) = match &self {
             Self::Domain(error) => (status_code(error), format_error(error)),
-            Self::Status { status, body } => (*status, (**body).clone()),
+            Self::Status { status, body } => (*status, body.as_ref().clone()),
         };
         body.request_id = request_id::current();
         log(&self, status, &body);
@@ -53,11 +63,7 @@ impl IntoResponse for HttpError {
 
 /// Fallback for unknown routes.
 pub async fn not_found() -> Response {
-    HttpError::Status {
-        status: StatusCode::NOT_FOUND,
-        body: Box::new(ErrorResponse::new("Not found", "NOT_FOUND")),
-    }
-    .into_response()
+    HttpError::status(StatusCode::NOT_FOUND, "Not found", "NOT_FOUND").into_response()
 }
 
 fn status_code(error: &DomainError) -> StatusCode {
@@ -70,35 +76,22 @@ fn status_code(error: &DomainError) -> StatusCode {
     }
 }
 
+/// Every body carries the message and `code`, `details` when there is context, and `field` for
+/// validation. Internal errors carry only a generic message.
 fn format_error(error: &DomainError) -> ErrorResponse {
-    match error {
-        DomainError::Forbidden { message, .. } => ErrorResponse {
-            error: message.clone(),
-            ..ErrorResponse::default()
-        },
-        DomainError::Validation { message, field, .. } => ErrorResponse {
-            error: message.clone(),
-            code: Some(error.code().to_owned()),
-            field: field.clone(),
-            ..ErrorResponse::default()
-        },
-        DomainError::Domain { message, .. } | DomainError::BusinessRule { message, .. } => {
-            ErrorResponse {
-                error: message.clone(),
-                code: Some(error.code().to_owned()),
-                details: Some(error.context()).filter(|context| !context.is_empty()),
-                ..ErrorResponse::default()
-            }
-        }
-        DomainError::EntityNotFound { .. } => ErrorResponse {
-            error: error.to_string(),
-            code: Some(error.code().to_owned()),
-            details: Some(error.context()),
-            ..ErrorResponse::default()
-        },
-        DomainError::Internal { .. } => {
-            ErrorResponse::new("An unexpected error occurred", "INTERNAL_ERROR")
-        }
+    if let DomainError::Internal { .. } = error {
+        return ErrorResponse::new("An unexpected error occurred", "INTERNAL_ERROR");
+    }
+    let field = match error {
+        DomainError::Validation { field, .. } => field.clone(),
+        _ => None,
+    };
+    ErrorResponse {
+        error: error.to_string(),
+        code: Some(error.code().to_owned()),
+        field,
+        details: Some(error.context()).filter(|context| !context.is_empty()),
+        ..ErrorResponse::default()
     }
 }
 
@@ -157,7 +150,26 @@ mod tests {
     fn maps_forbidden_to_403() {
         let error = DomainError::forbidden("Not allowed");
         assert_eq!(status_code(&error), StatusCode::FORBIDDEN);
-        assert_eq!(json_body(&error), json!({ "error": "Not allowed" }));
+        assert_eq!(
+            json_body(&error),
+            json!({ "error": "Not allowed", "code": "FORBIDDEN" })
+        );
+    }
+
+    #[test]
+    fn passes_context_to_details_for_every_client_error() {
+        for error in [
+            DomainError::validation("Too long").with_context("max", 80),
+            DomainError::forbidden("Not allowed").with_context("max", 80),
+            DomainError::new("Domain failure", "CUSTOM").with_context("max", 80),
+            DomainError::business_rule("Rule violated", "RULE").with_context("max", 80),
+        ] {
+            assert_eq!(
+                json_body(&error)["details"],
+                json!({ "max": 80 }),
+                "{error}"
+            );
+        }
     }
 
     #[test]
