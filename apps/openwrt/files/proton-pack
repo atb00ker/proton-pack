@@ -10,6 +10,9 @@ STALE=180     # seconds without a handshake before moving to another server
 FIRST=30      # seconds a new server gets for its first handshake
 INTERVAL=60   # seconds between checks in `watch`
 PEER=protonpack_server
+TABLE=1000   # the routing table of the tunnel's interface (proton-pack.defaults)
+RULES=5300    # after tailscaled's rules (5210 to 5270), before the main table (32766)
+DNS=10.2.0.1  # Proton's resolver, inside the tunnel
 
 setting() { uci -q get "proton-pack.main.$1"; }
 remember() { uci -q -P /var/state set "proton-pack.main.$1=$2"; }
@@ -26,7 +29,7 @@ iface() {
 }
 
 # GET <path> from the broker; the body goes to stdout. The token travels as the Basic password
-# because uclient-fetch cannot set headers. Fails with the exit codes above.
+# because older uclient-fetch cannot set headers, and -q would also hide the HTTP error. Fails with the exit codes above.
 fetch() {
 	broker=$(setting broker)
 	token=$(setting token)
@@ -35,7 +38,7 @@ fetch() {
 		return 1
 	fi
 	errors=$(mktemp)
-	if body=$(uclient-fetch -q -T 15 -O - --user router --password "$token" "$broker$1" 2>"$errors"); then
+	if body=$(uclient-fetch -T 15 -O - --user router --password "$token" "$broker$1" 2>"$errors"); then
 		rm -f "$errors"
 		echo "$body"
 		return 0
@@ -107,6 +110,92 @@ connect() {
 	say "Connected to $server ($(field "$body" '@.data.country'))."
 }
 
+source_network() {
+	name=$(setting source)
+	echo "${name:-lan}"
+}
+
+# The firewall zone that holds network <name>.
+zone_of() {
+	index=0
+	while name=$(uci -q get "firewall.@zone[$index].name"); do
+		for network in $(uci -q get "firewall.@zone[$index].network"); do
+			[ "$network" = "$1" ] && echo "$name" && return 0
+		done
+		index=$((index + 1))
+	done
+	return 1
+}
+
+# put <config.section> <type> <option=value>...
+put() {
+	section=$1
+	uci set "$section=$2"
+	shift 2
+	for option in "$@"; do uci set "$section.$option"; done
+}
+
+# Sends everything that comes in on the source network into the tunnel's own table: other local
+# networks stay reachable, a blackhole takes over while the tunnel is down, and IPv6, which Proton
+# does not carry, is refused instead of leaving through the WAN.
+route_source() {
+	source=$(source_network)
+	[ -n "$(uci -q get "network.$source")" ] || {
+		say "There is no network '$source' in /etc/config/network; check proton-pack.main.source."
+		return 1
+	}
+	zone=$(zone_of "$source") || {
+		say "The network '$source' is in no firewall zone; add it to one first."
+		return 1
+	}
+	put network.protonpack_local rule "in=$source" lookup=main suppress_prefixlength=0 "priority=$RULES"
+	put network.protonpack_tunnel rule "in=$source" "lookup=$TABLE" "priority=$((RULES + 1))"
+	put network.protonpack_blackhole route interface=loopback target=0.0.0.0/0 "table=$TABLE" \
+		type=blackhole metric=1000
+	put network.protonpack_local6 rule6 "in=$source" lookup=main suppress_prefixlength=0 "priority=$RULES"
+	put network.protonpack_refuse6 rule6 "in=$source" action=unreachable "priority=$((RULES + 1))"
+	put firewall.protonpack_forward forwarding "src=$zone" "dest=$(iface)"
+	if [ "$(setting dns)" = 0 ]; then
+		uci -q delete firewall.protonpack_dns
+		uci -q delete firewall.protonpack_dns6
+	else
+		put firewall.protonpack_dns redirect "src=$zone" "dest=$(iface)" family=ipv4 'proto=tcp udp' \
+			src_dport=53 "dest_ip=$DNS" dest_port=53 target=DNAT reflection=0
+		put firewall.protonpack_dns6 rule "src=$zone" family=ipv6 'proto=tcp udp' dest_port=53 \
+			target=REJECT
+	fi
+	return 0
+}
+
+unroute_source() {
+	for section in network.protonpack_local network.protonpack_tunnel network.protonpack_blackhole \
+		network.protonpack_local6 network.protonpack_refuse6 firewall.protonpack_forward \
+		firewall.protonpack_dns firewall.protonpack_dns6; do
+		uci -q delete "$section"
+	done
+	return 0
+}
+
+# Matches the router's routing and firewall to /etc/config/proton-pack, and reloads them only when
+# something changed, so a boot does not restart the network.
+apply() {
+	before=$(uci -q show network; uci -q show firewall)
+	if [ "$(setting enabled)" = 1 ]; then
+		route_source || {
+			uci -q revert network
+			uci -q revert firewall
+			return 1
+		}
+	else
+		unroute_source
+	fi
+	[ "$before" = "$(uci -q show network; uci -q show firewall)" ] && return 0
+	uci commit network
+	uci commit firewall
+	service network reload
+	service firewall reload
+}
+
 handshake() {
 	wg show "$(iface)" latest-handshakes 2>/dev/null | awk '{ print $2; exit }'
 }
@@ -160,6 +249,7 @@ status() {
 	fi
 	country=$(setting country)
 	echo "state: $state"
+	echo "network: $(source_network)"
 	echo "country: ${country:-any}"
 	echo "server: ${server:-none}"
 	[ "$last" -gt 0 ] && echo "last handshake: $((now - last)) seconds ago"
@@ -185,6 +275,7 @@ case "$1" in
 		uci set "proton-pack.main.country=$code"
 		uci commit proton-pack
 		;;
+	apply) apply ;;
 	check) check ;;
 	status) status ;;
 	watch)
@@ -194,7 +285,7 @@ case "$1" in
 		done
 		;;
 	*)
-		echo "usage: proton-pack key | connect | country <code|any> | status | check | watch" >&2
+		echo "usage: proton-pack key | connect | country <code|any> | status | apply | check | watch" >&2
 		exit 1
 		;;
 esac
