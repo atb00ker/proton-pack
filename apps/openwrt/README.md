@@ -4,10 +4,10 @@
 
 | File | Installed as | Job |
 | --- | --- | --- |
-| `files/proton-pack` | `/usr/sbin/proton-pack` | Fetches a peer, writes it into `/etc/config/network`, watches handshakes |
-| `files/proton-pack.config` | `/etc/config/proton-pack` | Broker URL, token, country, rotation |
-| `files/proton-pack.init` | `/etc/init.d/proton-pack` | Runs `proton-pack watch` under procd while enabled |
-| `files/proton-pack.defaults` | `/etc/uci-defaults/90-proton-pack` | First install: interface `proton` with a new key, firewall zone `proton`, LAN forwarding into it |
+| `files/proton-pack` | `/usr/sbin/proton-pack` | Fetches a peer, writes it into `/etc/config/network`, watches handshakes, routes the chosen network |
+| `files/proton-pack.config` | `/etc/config/proton-pack` | Broker URL, token, network, country, rotation |
+| `files/proton-pack.init` | `/etc/init.d/proton-pack` | Runs `proton-pack apply`, then `proton-pack watch` under procd while enabled |
+| `files/proton-pack.defaults` | `/etc/uci-defaults/90-proton-pack` | First install: interface `proton` with a new key and its own routing table, firewall zone `proton` |
 
 Dependencies are `kmod-wireguard`, `wireguard-tools`, `jsonfilter` and `uclient-fetch`; the last two ship with OpenWrt. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`); a broker on the LAN over `http` does not.
 
@@ -30,8 +30,10 @@ scp apps/openwrt/files/proton-pack root@router:/usr/sbin/proton-pack
 scp apps/openwrt/files/proton-pack.config root@router:/etc/config/proton-pack
 scp apps/openwrt/files/proton-pack.init root@router:/etc/init.d/proton-pack
 scp apps/openwrt/files/proton-pack.defaults root@router:/tmp/90-proton-pack
-ssh root@router 'chmod +x /usr/sbin/proton-pack /etc/init.d/proton-pack && sh /tmp/90-proton-pack'
+ssh root@router 'chmod +x /usr/sbin/proton-pack /etc/init.d/proton-pack && sh /tmp/90-proton-pack && /etc/init.d/network restart'
 ```
+
+The restart makes the network service load WireGuard support; connections drop for a moment.
 
 ## Register and Connect
 
@@ -45,11 +47,12 @@ curl --fail -X POST http://192.168.1.2:3000/v1/clients \
   -d '{"name":"router","publicKey":"<key from the router>"}'
 ```
 
-On the router, set the broker, the token and a country (empty for the best server anywhere), then start the watcher.
+On the router, set the broker, the token, the network to send through Proton and a country (empty for the best server anywhere), then start the service.
 
 ```bash
 uci set proton-pack.main.broker='http://192.168.1.2:3000'
 uci set proton-pack.main.token='<client token>'
+uci set proton-pack.main.source='guest'
 uci set proton-pack.main.country='CH'
 uci set proton-pack.main.enabled='1'
 uci commit proton-pack
@@ -67,24 +70,39 @@ proton-pack status
 - Failures are told apart in `logread -e proton-pack` and in the exit code: 2 the token was refused, 3 no servers in that country, 4 the broker cannot hand out a server (check its `/v1/status`), 5 the broker is unreachable. `proton-pack status` exits 0 only while handshakes are fresh.
 - The token is sent as the HTTP Basic password, because `uclient-fetch` cannot set headers, and is never printed or logged. It appears briefly in the process list while a request runs; on a router only root can run commands. The private key and the token live in `/etc/config/network` and `/etc/config/proton-pack`, both mode `0600`.
 
-## Kill Switch
+## One Network Through the Tunnel
 
-Switching servers runs `ifup proton`, and the LAN still has its usual forwarding to the WAN zone. To keep LAN traffic off the WAN while the tunnel is down, delete that forwarding so the `proton` zone is the only way out.
+`source` names the one network in `/etc/config/network` whose traffic uses Proton: `lan` by default, or for example `guest`. Every other network, and the router itself, keeps the WAN. `proton-pack apply` writes this and the service runs it at each start and after a change to `/etc/config/proton-pack`:
+
+| Setting | Job |
+| --- | --- |
+| Interface `proton` with `ip4table 1000` | The tunnel's default route stays out of the main table |
+| `rule` priority 5300 | Traffic from the source network to other local networks uses the main table, but not its default route |
+| `rule` priority 5301 | Everything else from the source network uses the tunnel's table |
+| `route` type `blackhole` in that table | Kill switch: with the tunnel down, traffic is dropped instead of leaving through the WAN |
+| `rule6` | Proton is IPv4 only, so the source network's IPv6 internet traffic is refused, not sent through the WAN |
+| Firewall `forwarding` | From the source network's zone to `proton` |
+| Firewall `redirect` and `rule` | The source network's IPv4 DNS goes to Proton's resolver in the tunnel, and the router's IPv6 DNS is closed to it |
+
+The priorities come after the rules of `tailscaled` (5210 to 5270), so tailnet addresses stay out of the tunnel when the router also runs Tailscale.
+
+With the DNS redirect the source network cannot resolve local names. `dns 0` leaves DNS to the router's resolver, which knows them but asks the internet provider's servers over the WAN.
+
+The kill switch stays while the service is stopped. `enabled 0` followed by `/etc/init.d/proton-pack restart` removes these settings, and the source network uses the WAN again.
 
 ```bash
-uci show firewall | grep -B2 "dest='wan'"   # find the forwarding with src='lan'
-uci delete firewall.<that section>
-uci commit firewall && /etc/init.d/firewall restart
+uci set proton-pack.main.source='guest'
+uci commit proton-pack
+/etc/init.d/proton-pack restart
 ```
-
-The router itself still reaches the broker on the LAN and the WireGuard endpoint over the WAN.
 
 ## Footprint
 
-The package adds 7.8 KB of shell and configuration. The rest is WireGuard itself (`kmod-wireguard`, `wireguard-tools`), which any WireGuard setup on OpenWrt needs. At runtime the watcher is one `ash` process that sleeps between checks, plus a short `uclient-fetch` when it changes servers. These numbers have not been measured on a router yet; measure on the target with `df /overlay` before and after installing, `free`, and `grep VmRSS /proc/$(pgrep -f 'proton-pack watch')/status`.
+The package adds 11.5 KB of shell and configuration. The rest is WireGuard itself (`kmod-wireguard`, `wireguard-tools`), which any WireGuard setup on OpenWrt needs. At runtime the watcher is one `ash` process that sleeps between checks, plus a short `uclient-fetch` when it changes servers. These numbers have not been measured on a router yet; measure on the target with `df /overlay` before and after installing, `free`, and `grep VmRSS /proc/$(pgrep -f 'proton-pack watch')/status`.
 
 ## Limits
 
 - IPv4 only, like the addresses Proton hands out.
-- One tunnel per router. The tunnel carries all LAN traffic; per-device routing is out of scope.
-- `tests/run.sh` runs the script under a POSIX shell against fake `uci`, `wg`, `uclient-fetch` and `jsonfilter` (`make test-openwrt`). It has not run on a router yet.
+- One tunnel per router, for one network; per-device routing is out of scope.
+- A port forwarded from the WAN to a device on the source network does not work, because its answers go into the tunnel.
+- `tests/run.sh` runs the script under a POSIX shell against fake `uci`, `wg`, `uclient-fetch` and `jsonfilter` (`make test-openwrt`). ZTNET's `scripts/test-openwrt.sh` runs the package in a booted OpenWrt 25.12 container beside `tailscaled`. It has not run on a router yet.

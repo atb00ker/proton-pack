@@ -13,7 +13,7 @@ command=$1
 target=$2
 case "$command" in
 	get)
-		value=$(grep -F "$target=" "$db" | grep "^$target=" | tail -n 1)
+		value=$(awk -v key="$target=" 'index($0, key) == 1' "$db" | tail -n 1)
 		[ -n "$value" ] || exit 1
 		echo "${value#*=}"
 		;;
@@ -30,6 +30,8 @@ case "$command" in
 		grep -v -e "^$target=" -e "^$target\." -e "^$target+=" "$db" >"$db.new"
 		mv "$db.new" "$db"
 		;;
-	commit) ;;
+	show) grep "^$target\." "$db" ;;
+	revert) cp "$FAKE/committed" "$db" ;;
+	commit) cp "$db" "$FAKE/committed" ;;
 	*) exit 1 ;;
 esac

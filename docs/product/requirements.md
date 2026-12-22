@@ -28,6 +28,7 @@ It has three parts (adopted 2026-12-19 in [#8](https://github.com/atb00ker/proto
 - Configure a supported ProtonVPN connection for a specified country or any available location. When the requested connection cannot be made, make failure clear rather than silently claiming success. Confirm that intended router traffic actually passes through the VPN.
 - Research the provider-supported authentication, protocol and server selection options available to OpenWrt before implementation; document account or compatibility limitations and keep secrets out of images, logs and ordinary output. Do not assume the container login method or two-factor flow works on the router.
 - Keep router functionality to connection and traffic forwarding. A rich management interface, extra VPN features and new client platforms are not prerequisites. Other unsupported environments may be considered later without weakening the original Docker scope.
+- The tunnel serves one chosen network of the router. Nothing of that network leaves through the WAN while the tunnel is down.
 - The router never holds Proton account credentials. It keeps only its own WireGuard private key and a token for the router API, and gets a peer for a country or the fastest server from the container.
 - The router can optionally rotate to a new server every N hours.
 - The current tunnel keeps working while the container is down; only country changes, failover and certificate renewal wait for it.

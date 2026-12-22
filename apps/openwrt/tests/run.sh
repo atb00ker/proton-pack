@@ -26,7 +26,14 @@ proton-pack.main.broker=http://192.0.2.10:3000
 proton-pack.main.token=router-token
 proton-pack.main.interface=proton
 network.proton.private_key=private
+network.lan=interface
+network.guest=interface
+firewall.@zone[0].name=lan
+firewall.@zone[0].network=lan
+firewall.@zone[1].name=visitors
+firewall.@zone[1].network=iot guest
 CONFIG
+	cp "$FAKE/uci" "$FAKE/committed"
 }
 
 answer() {
@@ -148,6 +155,40 @@ expect_eq "$code" 0 "status exit while up"
 case "$output" in *"state: up"*"server: CH#1"*) ;; *) fail "status output: $output" ;; esac
 run key
 expect_eq "$output" "public-of-private" "public key"
+
+# Only the chosen network is routed into the tunnel's table, through its own firewall zone.
+reset
+echo "proton-pack.main.source=guest" >>"$FAKE/uci"
+run apply
+expect_eq "$code" 0 "apply exit"
+expect_eq "$(get network.protonpack_tunnel.in)" guest "routed network"
+expect_eq "$(get network.protonpack_tunnel.lookup)" "$(get network.protonpack_blackhole.table)" "fallback table"
+expect_eq "$(get network.protonpack_blackhole.type)" blackhole "fallback"
+expect_eq "$(get network.protonpack_refuse6.action)" unreachable "IPv6"
+expect_eq "$(get firewall.protonpack_forward.src)" visitors "forwarded zone"
+expect_eq "$(get firewall.protonpack_dns.dest_ip)" 10.2.0.1 "DNS"
+expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "reloads"
+
+# Nothing changed: nothing reloads.
+run apply
+expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "reloads without a change"
+
+# The router's own resolver, then a network that does not exist, then off.
+echo "proton-pack.main.dns=0" >>"$FAKE/uci"
+run apply
+expect_eq "$(get firewall.protonpack_dns)$(get firewall.protonpack_dns6)" "" "DNS left to the router"
+cp "$FAKE/uci" "$FAKE/before"
+echo "proton-pack.main.source=nowhere" >>"$FAKE/uci"
+run apply
+expect_eq "$code" 1 "unknown network exit"
+case "$output" in *"no network 'nowhere'"*) ;; *) fail "unknown network message: $output" ;; esac
+expect_eq "$(get network.protonpack_tunnel.in)" guest "routing after a refused apply"
+cp "$FAKE/before" "$FAKE/uci"
+echo "proton-pack.main.enabled=0" >>"$FAKE/uci"
+run apply
+if grep -q '^[a-z]*\.protonpack_' "$FAKE/uci"; then
+	fail "settings left after turning it off: $(grep protonpack_ "$FAKE/uci")"
+fi
 
 if [ "$failures" -gt 0 ]; then
 	echo "$failures failure(s)" >&2

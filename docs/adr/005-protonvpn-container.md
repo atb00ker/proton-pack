@@ -20,7 +20,7 @@ One `protonvpn` container on an always-on x86-64 host:
 
 Both parts are optional, each switched by an environment variable: router API only, tunnel only, or both. The Proton session runs whenever either is on. Both off is a startup error with a clear message.
 
-The OpenWrt package keeps only `kmod-wireguard`, `wireguard-tools` and a shell script using tools in base OpenWrt (`uclient-fetch`, `jsonfilter`, `uci`). It holds its own key and an API token, asks for a peer by country or fastest, and can rotate every N hours or when the handshake goes stale. The container is not in the router's traffic path: if it is down, the current tunnel keeps working until its certificate expires (up to a year).
+The OpenWrt package keeps only `kmod-wireguard`, `wireguard-tools` and a shell script using tools in base OpenWrt (`uclient-fetch`, `jsonfilter`, `uci`). It holds its own key and an API token, asks for a peer by country or fastest, and can rotate every N hours or when the handshake goes stale. The tunnel serves one chosen network through its own routing table, with a blackhole route as the kill switch. The container is not in the router's traffic path: if it is down, the current tunnel keeps working until its certificate expires (up to a year).
 
 The Proton protocol is implemented from its public description in Rust; the reference clients are GPL-3.0 and this project is MIT ([#3](https://github.com/atb00ker/proton-pack/issues/3)).
 
