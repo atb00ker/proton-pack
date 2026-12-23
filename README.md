@@ -90,6 +90,7 @@ See [docs/env.md](./docs/env.md) for the full reference.
 - **Product**: [idea](./docs/product/idea.md), [requirements](./docs/product/requirements.md) and [coverage](./docs/product/coverage.md)
 - **Design**: [ADR-005](./docs/adr/005-protonvpn-container.md), one `protonvpn` container for the router API and the tunnel
 - **Environment variables**: [docs/env.md](./docs/env.md)
+- **Data on the server**: [docs/server-data.md](./docs/server-data.md) (every stored field, and who reads it)
 - **Dependency updates**: [docs/dependency-updates.md](./docs/dependency-updates.md)
 - **OpenAPI / Swagger**: [docs/openapi.md](./docs/openapi.md)
 - [Deploy the container](./docs/deployment-container.md)
