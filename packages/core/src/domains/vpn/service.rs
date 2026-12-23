@@ -45,19 +45,23 @@ impl VpnService {
                 "CLIENT_EXISTS",
             ));
         }
-        clients.push(client.clone());
-        self.store.save(&clients)?;
+        let mut updated = clients.clone();
+        updated.push(client.clone());
+        self.store.save(&updated)?;
+        *clients = updated;
         Ok(client)
     }
 
     pub fn remove(&self, name: &str) -> DomainResult<()> {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = clients.len();
-        clients.retain(|client| client.name != name);
-        if clients.len() == before {
+        let mut updated = clients.clone();
+        updated.retain(|client| client.name != name);
+        if updated.len() == clients.len() {
             return Err(DomainError::not_found("Client", name));
         }
-        self.store.save(&clients)
+        self.store.save(&updated)?;
+        *clients = updated;
+        Ok(())
     }
 
     /// The client that owns `token`, if any.
@@ -233,7 +237,7 @@ pub fn certificate_due(expires_at: Option<i64>, now: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
 
@@ -281,15 +285,21 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MemoryStore(Mutex<Vec<Client>>);
+    struct MemoryStore {
+        clients: Mutex<Vec<Client>>,
+        full: AtomicBool,
+    }
 
     impl ClientStore for MemoryStore {
         fn load(&self) -> DomainResult<Vec<Client>> {
-            Ok(self.0.lock().expect("lock").clone())
+            Ok(self.clients.lock().expect("lock").clone())
         }
 
         fn save(&self, clients: &[Client]) -> DomainResult<()> {
-            *self.0.lock().expect("lock") = clients.to_vec();
+            if self.full.load(Ordering::SeqCst) {
+                return Err(DomainError::internal("test.store.full", "disk full"));
+            }
+            *self.clients.lock().expect("lock") = clients.to_vec();
             Ok(())
         }
     }
@@ -368,5 +378,24 @@ mod tests {
         service.remove("router").expect("removed");
         assert!(service.authenticate("token").is_none());
         assert!(service.remove("router").is_err());
+    }
+
+    #[test]
+    fn a_failed_save_changes_nothing() {
+        let (service, _, store) = setup(SessionState::Active);
+        store.full.store(true, Ordering::SeqCst);
+        assert!(service.register("router", KEY, "token").is_err());
+        assert!(service.authenticate("token").is_none());
+
+        store.full.store(false, Ordering::SeqCst);
+        service
+            .register("router", KEY, "token")
+            .expect("registered");
+        store.full.store(true, Ordering::SeqCst);
+        assert!(service.remove("router").is_err());
+
+        store.full.store(false, Ordering::SeqCst);
+        service.remove("router").expect("removed on the next try");
+        assert!(service.authenticate("token").is_none());
     }
 }

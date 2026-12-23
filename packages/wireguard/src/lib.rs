@@ -15,6 +15,7 @@ use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
+use defguard_wireguard_rs::error::WireguardInterfaceError;
 use defguard_wireguard_rs::key::Key;
 use defguard_wireguard_rs::net::IpAddrMask;
 use defguard_wireguard_rs::peer::Peer as WireguardPeer;
@@ -90,14 +91,10 @@ impl KernelTunnel {
             .map_err(|error| DomainError::internal("wireguard.routes.dns.failed", error))?;
 
         match api.configure_peer_routing(std::slice::from_ref(peer)) {
-            Ok(()) => Ok(api),
-            // The library also sets `src_valid_mark`, which a container can only read; Docker
-            // sets it through `sysctls`.
-            Err(_) if src_valid_mark_set() => Ok(api),
-            Err(error) => Err(DomainError::internal(
-                "wireguard.routes.default.failed",
-                error,
-            )),
+            Err(error) if !only_mark_failed(&error, src_valid_mark_set()) => Err(
+                DomainError::internal("wireguard.routes.default.failed", error),
+            ),
+            _ => Ok(api),
         }
     }
 }
@@ -182,6 +179,30 @@ fn wireguard_peer(peer: &Peer) -> DomainResult<WireguardPeer> {
     Ok(wireguard_peer)
 }
 
+/// True when every route and rule is in place and only the last step failed: the library writes
+/// `src_valid_mark`, which a container can only read; Docker sets it through `sysctls`. Routes and
+/// rules fail with a netlink error, and without them traffic would leave around the tunnel.
+fn only_mark_failed(error: &WireguardInterfaceError, mark_set: bool) -> bool {
+    mark_set && matches!(error, WireguardInterfaceError::IoError(_))
+}
+
 fn src_valid_mark_set() -> bool {
     fs::read_to_string(SRC_VALID_MARK).is_ok_and(|value| value.trim() == "1")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn only_the_read_only_mark_is_forgiven() {
+        let mark = WireguardInterfaceError::IoError(io::ErrorKind::ReadOnlyFilesystem.into());
+        assert!(only_mark_failed(&mark, true));
+        assert!(!only_mark_failed(&mark, false));
+
+        let rule = WireguardInterfaceError::NetlinkError("Failed to add rule".to_owned());
+        assert!(!only_mark_failed(&rule, true));
+    }
 }
