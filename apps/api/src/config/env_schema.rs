@@ -28,6 +28,20 @@ pub struct TunnelConfig {
 /// Private networks: the LAN that reaches the published API, and Docker's own networks.
 const LOCAL_NETWORKS: &str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
 
+const PROTON_SETTINGS: &[&str] = &[
+    "PROTONPACK_SERVER",
+    "PROTONPACK_TUNNEL",
+    "PROTONPACK_COUNTRY",
+    "PROTONPACK_LOCAL_NETWORKS",
+    "PROTONPACK_ADMIN_TOKEN_FILE",
+    "PROTON_API_URL",
+    "PROTON_APP_VERSION",
+    "PROTON_USER_AGENT",
+    "PROTON_USERNAME",
+    "PROTON_PASSWORD_FILE",
+    "PROTON_TOTP_SECRET_FILE",
+];
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppConfig {
     pub environment: Environment,
@@ -57,7 +71,7 @@ impl AppConfig {
         let port = parser.parse_or::<u16>("PORT", 3000);
         let log_level = parser.parse_or("LOG_LEVEL", LogLevel::Info);
         let server = parser.parse_or("PROTONPACK_SERVER", true);
-        let tunnel = tunnel(&mut parser);
+        let tunnel = tunnel(env, &mut parser);
         let state_dir = parser
             .optional("STATE_DIR")
             .map_or_else(|| PathBuf::from("/var/lib/proton-pack"), PathBuf::from);
@@ -86,11 +100,22 @@ impl AppConfig {
         if enabled && admin_token_file.is_none() {
             parser.reject("PROTONPACK_ADMIN_TOKEN_FILE");
         }
+        let mut unknown: Vec<_> = env
+            .names()
+            .filter(|name| name.starts_with("PROTONPACK_") || name.starts_with("PROTON_"))
+            .filter(|name| !PROTON_SETTINGS.contains(name) && !service_link(name))
+            .collect();
+        unknown.sort_unstable();
+        for name in unknown {
+            parser.reject(name);
+        }
         parser.finish("api.config.env.invalid")?;
         if !enabled {
             return Err(EnvError {
                 key: "api.config.nothing-to-run",
-                fields: vec!["PROTONPACK_SERVER", "PROTONPACK_TUNNEL"],
+                fields: ["PROTONPACK_SERVER", "PROTONPACK_TUNNEL"]
+                    .map(str::to_owned)
+                    .into(),
             });
         }
 
@@ -124,9 +149,52 @@ impl AppConfig {
     }
 }
 
+/// Docker and Kubernetes inject service discovery variables for a service named protonpack.
+fn service_link(name: &str) -> bool {
+    if matches!(
+        name,
+        "PROTONPACK_NAME"
+            | "PROTONPACK_PORT"
+            | "PROTONPACK_SERVICE_HOST"
+            | "PROTONPACK_SERVICE_PORT"
+    ) {
+        return true;
+    }
+    if let Some(port_name) = name.strip_prefix("PROTONPACK_SERVICE_PORT_") {
+        return !port_name.is_empty()
+            && port_name
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    }
+    let Some(link) = name.strip_prefix("PROTONPACK_PORT_") else {
+        return false;
+    };
+    let mut parts = link.split('_');
+    let Some(port) = parts.next() else {
+        return false;
+    };
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
+        && matches!(parts.next(), Some("TCP" | "UDP" | "SCTP"))
+        && matches!(parts.next(), None | Some("ADDR" | "PORT" | "PROTO"))
+        && parts.next().is_none()
+}
+
 /// `PROTONPACK_TUNNEL` with its country and local networks; `None` while the tunnel is off.
-fn tunnel(parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
+fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
     let enabled = parser.parse_or("PROTONPACK_TUNNEL", false);
+    if env.contains("PROTONPACK_TUNNEL") && env.get("PROTONPACK_TUNNEL").is_none() {
+        parser.reject("PROTONPACK_TUNNEL");
+    }
+    if !enabled {
+        for name in ["PROTONPACK_COUNTRY", "PROTONPACK_LOCAL_NETWORKS"] {
+            if env.contains(name) {
+                parser.reject(name);
+            }
+        }
+        return None;
+    }
     let country = parser.optional("PROTONPACK_COUNTRY");
     let networks = parser
         .optional("PROTONPACK_LOCAL_NETWORKS")
@@ -147,7 +215,7 @@ fn tunnel(parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
         parser.reject("PROTONPACK_LOCAL_NETWORKS");
         return None;
     };
-    enabled.then_some(TunnelConfig {
+    Some(TunnelConfig {
         country,
         local_networks,
     })
@@ -250,6 +318,60 @@ mod tests {
         assert_eq!(
             error.fields,
             vec!["PROTONPACK_COUNTRY", "PROTONPACK_LOCAL_NETWORKS"]
+        );
+    }
+
+    #[test]
+    fn refuses_proton_setting_typos() {
+        let error = AppConfig::parse(&env(&[
+            ("PROTONPACK_TUNEL", "true"),
+            ("PROTON_API_URl", "https://example.test"),
+            ("PROTONPACK_PORT_3000_TC", "ignored"),
+        ]))
+        .expect_err("unknown settings");
+        assert_eq!(error.key, "api.config.env.invalid");
+        assert_eq!(
+            error.fields,
+            [
+                "PROTONPACK_PORT_3000_TC",
+                "PROTONPACK_TUNEL",
+                "PROTON_API_URl"
+            ]
+        );
+    }
+
+    #[test]
+    fn accepts_generated_service_link_names() {
+        let config = AppConfig::parse(&env(&[
+            ("PROTONPACK_PORT", "tcp://10.0.0.3:3000"),
+            ("PROTONPACK_PORT_3000_TCP", "tcp://10.0.0.3:3000"),
+            ("PROTONPACK_PORT_3000_TCP_ADDR", "10.0.0.3"),
+            ("PROTONPACK_PORT_3000_TCP_PORT", "3000"),
+            ("PROTONPACK_PORT_3000_TCP_PROTO", "tcp"),
+            ("PROTONPACK_SERVICE_HOST", "10.0.0.3"),
+            ("PROTONPACK_SERVICE_PORT", "3000"),
+            ("PROTONPACK_SERVICE_PORT_HTTP_API", "3000"),
+        ]))
+        .expect("service links are not Proton settings");
+        assert!(config.server);
+        assert!(config.tunnel.is_none());
+    }
+
+    #[test]
+    fn rejects_blank_switch_and_tunnel_settings_when_off() {
+        let error = AppConfig::parse(&env(&[
+            ("PROTONPACK_TUNNEL", " "),
+            ("PROTONPACK_COUNTRY", ""),
+            ("PROTONPACK_LOCAL_NETWORKS", "192.168.1.0/24"),
+        ]))
+        .expect_err("invalid tunnel settings");
+        assert_eq!(
+            error.fields,
+            [
+                "PROTONPACK_TUNNEL",
+                "PROTONPACK_COUNTRY",
+                "PROTONPACK_LOCAL_NETWORKS"
+            ]
         );
     }
 
