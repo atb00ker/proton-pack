@@ -39,21 +39,21 @@ The restart makes the network service load WireGuard support; connections drop f
 
 ## Register and Connect
 
-Print the router's public key, register it on the broker with the administrator token, and store the client token the broker answers with.
+Print the router's WireGuard public key. On the broker host, register it and read the broker's signing public key. Copy the signing key directly from the trusted host as part of setup.
 
 ```bash
 ssh root@router proton-pack key
-{ printf 'Authorization: Bearer '; sudo cat /etc/proton-pack/admin-token; } |
-  curl --fail -X POST http://192.168.1.2:3000/v1/clients -H @- \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"router","publicKey":"<key from the router>"}'
+docker exec protonvpn /server clients add router '<key from the router>'
+docker exec protonvpn /server key
 ```
 
-On the router, set the broker, the token, the network to send through Proton and a country (empty for the best server anywhere), then start the service.
+On the router, set the broker, its pinned signing key, the client name and token, and the network and country to use. Upgrade both the broker and router package before enabling signed peer responses.
 
 ```bash
 uci set proton-pack.main.broker='http://192.168.1.2:3000'
 uci set proton-pack.main.token='<client token>'
+uci set proton-pack.main.client='router'
+uci set proton-pack.main.broker_key='<public key printed by /server key>'
 uci set proton-pack.main.source='guest'
 uci set proton-pack.main.country='CH'
 uci set proton-pack.main.enabled='1'
@@ -64,6 +64,8 @@ proton-pack status
 ```
 
 `proton-pack country DE` switches countries (`any` for the best server); the country is stored only when the broker found a server there. `rotate_hours` moves to another server every N hours.
+
+The router verifies the broker signature and the request challenge before changing peers. A stolen client token can request peers, countries, and status for that registration. It cannot register or remove clients or sign a peer as the broker.
 
 ## Behavior
 

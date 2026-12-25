@@ -18,6 +18,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::config::AppConfig;
+use crate::helpers::signing::PeerSigner;
 use crate::helpers::tunnel::TunnelController;
 use crate::{AppDependencies, create_app};
 
@@ -96,12 +97,19 @@ impl ClientStore for MemoryStore {
 }
 
 pub fn app_with(session: SessionState) -> Router {
-    create_app(AppDependencies {
+    signed_app(session).0
+}
+
+pub fn signed_app(session: SessionState) -> (Router, Arc<PeerSigner>) {
+    let signer = Arc::new(PeerSigner::generate().expect("signer"));
+    let app = create_app(AppDependencies {
         config: config(),
         vpn: vpn(session),
+        peer_signer: Some(signer.clone()),
         tunnel: None,
         admin_token: ADMIN_TOKEN.to_owned(),
-    })
+    });
+    (app, signer)
 }
 
 fn vpn(session: SessionState) -> Arc<VpnService> {
@@ -177,6 +185,7 @@ pub fn tunnel_app_with(
     let app = create_app(AppDependencies {
         config: AppConfig { server, ..config() },
         vpn,
+        peer_signer: server.then(|| Arc::new(PeerSigner::generate().expect("signer"))),
         tunnel: Some(tunnel.clone()),
         admin_token: ADMIN_TOKEN.to_owned(),
     });

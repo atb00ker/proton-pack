@@ -45,13 +45,10 @@ Signing in again replaces the stored session before asking Proton to end the pre
 Each router or device gets its own name and token. The client generates its WireGuard key pair and sends only the public key; the private key never leaves it.
 
 ```bash
-{ printf 'Authorization: Bearer '; sudo cat /etc/proton-pack/admin-token; } |
-  curl --fail -X POST http://192.168.1.2:3000/v1/clients -H @- \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"router","publicKey":"<wireguard public key>"}'
+docker exec protonvpn /server clients add router '<wireguard public key>'
 ```
 
-The answer shows the client token once. The server keeps only its SHA-256 hash. The client then asks `GET /v1/peer` (optionally `?country=CH` and `&avoid=<server name>`) with that token and gets the endpoint, server public key, tunnel address, and DNS. The [OpenWrt package](../apps/openwrt/README.md) requests peers on the router using its token as the HTTP Basic password. The interactive API reference is at `/ui`.
+The answer shows the client token once. The server keeps only its SHA-256 hash. The client then asks `GET /v1/peer` (optionally `?country=CH` and `&avoid=<server name>`, plus the required `nonce` for signed peers) with that token and gets the endpoint, server public key, tunnel address, and DNS. The [OpenWrt package](../apps/openwrt/README.md) requests peers on the router using its token as the HTTP Basic password. The interactive API reference is at `/ui`.
 
 ## Removing a Client and Restoring State
 

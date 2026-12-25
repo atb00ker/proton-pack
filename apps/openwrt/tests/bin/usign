@@ -1,0 +1,6 @@
+#!/bin/sh
+# Test stand-in. The real usign signature is verified in the OpenWrt integration test.
+[ "$1" = -V ] && [ "$2" = -p ] && [ "$4" = -x ] && [ "$6" = -m ] || exit 1
+[ "$(sed -n '2p' "$3")" = 'dGVzdC1rZXk=' ] || exit 1
+digest=$(sha256sum "$7" | cut -d ' ' -f 1)
+[ "$(sed -n '2p' "$5")" = "$digest" ]
