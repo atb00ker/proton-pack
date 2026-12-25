@@ -65,6 +65,7 @@ impl ClientStore for FileClientStore {
                 public_key: client.public_key,
                 token_hash: client.token_hash,
                 certificate_expires_at: client.certificate_expires_at,
+                certificate_error: None,
             })
             .collect())
     }
@@ -150,6 +151,7 @@ mod tests {
             public_key: "key".to_owned(),
             token_hash: "hash".to_owned(),
             certificate_expires_at: Some(42),
+            certificate_error: None,
         };
         store.save(std::slice::from_ref(&client)).expect("saved");
         assert_eq!(store.load().expect("loaded"), vec![client]);

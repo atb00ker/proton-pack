@@ -10,6 +10,9 @@ use crate::shared::errors::DomainResult;
 pub trait VpnProvider: Send + Sync {
     fn session(&self) -> SessionState;
 
+    /// Validates that a WireGuard public key can be used to request a certificate.
+    fn validate_public_key(&self, public_key: &str) -> DomainResult<()>;
+
     /// The current server list and the account's highest server tier.
     async fn catalog(&self) -> DomainResult<Catalog>;
 

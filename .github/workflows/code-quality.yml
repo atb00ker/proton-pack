@@ -157,7 +157,7 @@ jobs:
           docker exec api /server health
           curl -sf -X POST http://127.0.0.1:3000/v1/clients \
             -H 'Authorization: Bearer ci-admin-token' -H 'Content-Type: application/json' \
-            -d '{"name":"ci","publicKey":"q0Bm0tYQ1z0eAyVnZ3c8v3Yq0Bm0tYQ1z0eAyVnZ3c8="}' >/dev/null
+            -d '{"name":"ci","publicKey":"hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="}' >/dev/null
           docker rm -f api
           docker volume rm proton-pack-ci
 

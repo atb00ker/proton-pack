@@ -52,6 +52,10 @@ impl VpnProvider for FakeProvider {
         self.0
     }
 
+    fn validate_public_key(&self, _public_key: &str) -> DomainResult<()> {
+        Ok(())
+    }
+
     async fn catalog(&self) -> DomainResult<Catalog> {
         let server = |name: &str, country: &str, score: f64| Server {
             name: name.to_owned(),

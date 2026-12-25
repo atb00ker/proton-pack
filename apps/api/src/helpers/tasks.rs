@@ -44,7 +44,12 @@ async fn refresh(vpn: &VpnService) -> bool {
 
 /// Renews the certificates that expire soon.
 async fn renew(vpn: &VpnService) {
-    match vpn.renew(now()).await {
+    match vpn
+        .renew(now(), |client, error| {
+            tracing::warn!(client, code = error.code(), "api.certificate.renew.failed");
+        })
+        .await
+    {
         Ok(0) => {}
         Ok(renewed) => tracing::info!(renewed, "api.certificates.renewed"),
         Err(error) => {
