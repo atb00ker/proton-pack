@@ -274,9 +274,18 @@ case "$output" in *"No Proton Pack forward guard is installed"*"can use the WAN"
 	*) fail "unguarded apply failure reason: $output" ;;
 esac
 
-# Only the chosen network is routed into the tunnel's table, through its own firewall zone.
+# Only the chosen network's device is routed into the tunnel's table.
 reset
 echo "proton-pack.main.source=guest" >>"$FAKE/uci"
+cat >>"$PROTONPACK_UCI_CONFIG_DIR/firewall" <<'CONFIG'
+firewall.protonpack_forward=forwarding
+firewall.protonpack_forward.src=visitors
+firewall.protonpack_dns=redirect
+firewall.protonpack_dns.src=visitors
+firewall.protonpack_dns.dest_ip=10.2.0.1
+firewall.protonpack_dns6=rule
+firewall.protonpack_dns6.src=visitors
+CONFIG
 run apply
 expect_eq "$code" 0 "apply exit"
 expect_eq "$(get network.protonpack_tunnel.in)" guest "routed network"
@@ -286,8 +295,18 @@ expect_eq "$(get network.protonpack_refuse6.action)" unreachable "IPv6"
 expect_eq "$(get network.protonpack_local)$(get network.protonpack_local6)" "" "no broad main-table shortcut"
 expect_eq "$(get network.proton.nohostroute)" 1 "no peer host route"
 expect_eq "$(get network.protonpack_dns_route.dest)" "10.2.0.1/32" "DNS always uses the tunnel table"
-expect_eq "$(get firewall.protonpack_forward.src)" visitors "forwarded zone"
-expect_eq "$(get firewall.protonpack_dns.dest_ip)" 10.2.0.1 "DNS"
+expect_eq "$(get firewall.protonpack_devices.position)" table-prepend "shared device definitions"
+expect_eq "$(get firewall.protonpack_forward.chain)" forward "exact forwarding hook"
+expect_eq "$(get firewall.protonpack_dns.chain)" dstnat "IPv4 DNS hook"
+expect_eq "$(get firewall.protonpack_dns6.chain)" input "IPv6 DNS hook"
+expect_eq "$(get firewall.protonpack_forward.src)$(get firewall.protonpack_dns.src)$(get firewall.protonpack_dns6.src)" "" "no zone-wide forwarding or DNS"
+grep -q 'define protonpack_source = "br-guest"' "$PROTONPACK_RUN_DIR/fw4-devices.nft" || fail "DNS source device"
+grep -Fq "iifname \$protonpack_source oifname \$protonpack_tunnel" "$PROTONPACK_RUN_DIR/fw4-forward.nft" ||
+	fail "forwarding should match both devices"
+grep -Fq "iifname \$protonpack_source meta nfproto ipv4" "$PROTONPACK_RUN_DIR/fw4-dns4.nft" ||
+	fail "IPv4 DNS should match the source device"
+grep -Fq "iifname \$protonpack_source meta nfproto ipv6" "$PROTONPACK_RUN_DIR/fw4-dns6.nft" ||
+	fail "IPv6 DNS should match the source device"
 expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "reloads"
 grep -q 'iifname "br-guest" oifname != { "proton", "tailscale0", "br-lan" } counter drop' "$FAKE/guard" ||
 	fail "guard must match the source device and only allow trusted interfaces"
@@ -307,11 +326,14 @@ run refresh-routing
 expect_eq "$code" 0 "interface refresh exit"
 grep -q 'iifname "br-renamed"' "$FAKE/guard" || fail "stale protected device"
 grep -q 'ip -4 rule del pref 5300 iif br-guest' "$FAKE/log" || fail "stale local route rule"
-expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "no services reloaded during interface refresh"
+grep -q 'define protonpack_source = "br-renamed"' "$PROTONPACK_RUN_DIR/fw4-devices.nft" ||
+	fail "stale firewall include device"
+expect_eq "$(grep -c '^service network reload$' "$FAKE/log")" 1 "no network reload during interface refresh"
+expect_eq "$(grep -c '^service firewall reload$' "$FAKE/log")" 2 "firewall loaded the refreshed device"
 
 # Nothing changed: nothing reloads.
 run apply
-expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "reloads without a change"
+expect_eq "$(grep -c '^service ' "$FAKE/log")" 3 "reloads without a change"
 
 # The router's own resolver, then a network that does not exist, then off.
 echo "proton-pack.main.dns=0" >>"$FAKE/uci"
@@ -331,6 +353,7 @@ if grep -q '^[a-z]*\.protonpack_' "$PROTONPACK_UCI_CONFIG_DIR/network" "$PROTONP
 	fail "settings left after turning it off"
 fi
 [ ! -f "$FAKE/guard" ] || fail "forward guard left after turning off"
+[ ! -f "$PROTONPACK_RUN_DIR/fw4-devices.nft" ] || fail "firewall include left after turning off"
 
 # Own writes must never commit or discard an operator's staged changes.
 reset

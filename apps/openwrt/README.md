@@ -86,8 +86,8 @@ proton-pack status
 | `route` type `blackhole` in that table | Kill switch: with the tunnel down, traffic is dropped instead of leaving through the WAN |
 | IPv6 source rule at priority 5301 | Nonlocal IPv6 traffic is refused |
 | Early nftables forward guard | Traffic received on the selected source device may leave only through the tunnel, a trusted local device, or Tailscale |
-| Firewall `forwarding` | From the source network's zone to `proton` |
-| Firewall `redirect` and `rule` | The source network's IPv4 DNS goes to Proton's resolver in the tunnel, and the router's IPv6 DNS is closed to it |
+| Firewall4 forward include | Allows forwarding from the source device to `proton` |
+| Firewall4 DNS includes | The source device's IPv4 DNS goes to Proton's resolver in the tunnel and its access to the router's IPv6 DNS is closed |
 
 The priorities come after the rules of `tailscaled` (5210 to 5270), so tailnet addresses use `tailscale0` when the router also runs Tailscale.
 
@@ -95,7 +95,7 @@ The local table uses routes on static local interfaces, including delegated IPv6
 
 Disable Firewall4 software and hardware flow offloading before enabling Proton Pack routing. Offloaded connections can bypass the forward guard.
 
-With the DNS redirect the source network cannot resolve local names. `dns 0` leaves DNS to the router's resolver, which knows them but asks the internet provider's servers over the WAN.
+With the DNS redirect the source network cannot resolve local names. `dns 0` leaves DNS to the router's resolver, which knows them but asks the internet provider's servers over the WAN. Other networks in the same firewall zone retain their own DNS and forwarding. Device changes refresh the Firewall4 includes.
 
 The kill switch stays while the service is stopped. `enabled 0` followed by `/etc/init.d/proton-pack restart` removes these settings, and the source network uses the WAN again.
 
