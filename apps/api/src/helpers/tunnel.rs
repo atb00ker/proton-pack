@@ -28,6 +28,11 @@ impl TunnelController {
         self.service.set_country(country, now()).await
     }
 
+    pub async fn renew_connected(&self) -> DomainResult<()> {
+        let _change = self.change.lock().await;
+        self.service.renew_connected(now()).await
+    }
+
     pub fn status(&self, time: i64) -> TunnelStatus {
         self.service.status(time)
     }

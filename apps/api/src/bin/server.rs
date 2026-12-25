@@ -63,7 +63,11 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
         "api.server.listening"
     );
 
-    let maintenance = tokio::spawn(tasks::maintain(vpn, config.refresh_interval));
+    let maintenance = tokio::spawn(tasks::maintain(
+        vpn,
+        tunnel.clone(),
+        config.refresh_interval,
+    ));
     let health_tunnel = tunnel.clone();
     let health = tokio::spawn(async move {
         if let Err(error) = health.serve(health_tunnel).await {

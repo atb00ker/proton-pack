@@ -8,7 +8,7 @@ use crate::domains::tunnel::entities::{
 };
 use crate::domains::tunnel::ports::{TunnelDriver, TunnelKeyStore};
 use crate::domains::vpn::entities::Peer;
-use crate::domains::vpn::service::{VpnService, certificate_due};
+use crate::domains::vpn::service::{VpnService, certificate_due, certificate_valid};
 use crate::shared::errors::DomainResult;
 
 struct Connection {
@@ -21,7 +21,11 @@ struct Inner {
     country: Option<String>,
     connection: Option<Connection>,
     error: Option<String>,
+    failed: Vec<(String, i64)>,
 }
+
+/// Retry an old failed server once its exclusion expires.
+const FAILURE_WINDOW: i64 = 15 * 60;
 
 pub struct TunnelService {
     vpn: Arc<VpnService>,
@@ -61,6 +65,7 @@ impl TunnelService {
                 country: country.map(str::to_ascii_uppercase),
                 connection: None,
                 error: None,
+                failed: Vec::new(),
             }),
         })
     }
@@ -68,31 +73,36 @@ impl TunnelService {
     /// Connects when nothing is connected yet, and moves to another server in the same country
     /// when the current one stopped answering. Called on a short interval.
     pub async fn check(&self, now: i64) -> DomainResult<()> {
-        let (country, avoid) = {
-            let inner = self.lock();
-            match &inner.connection {
-                None => (inner.country.clone(), None),
-                Some(connection) => {
-                    if now - connection.connected_at < FIRST_HANDSHAKE_SECONDS
-                        || self.traffic().fresh(now)
-                    {
-                        return Ok(());
-                    }
-                    (
-                        inner.country.clone(),
-                        Some(connection.peer.server_name.clone()),
-                    )
+        let traffic = self.traffic();
+        let (country, tried) = {
+            let mut inner = self.lock();
+            inner
+                .failed
+                .retain(|(_, failed_at)| now.saturating_sub(*failed_at) < FAILURE_WINDOW);
+            if let Some(connection) = &inner.connection {
+                if now - connection.connected_at < FIRST_HANDSHAKE_SECONDS || traffic.fresh(now) {
+                    return Ok(());
+                }
+                let failed = connection.peer.server_name.clone();
+                if !inner.failed.iter().any(|(server, _)| server == &failed) {
+                    inner.failed.push((failed, now));
                 }
             }
+            let tried: Vec<_> = inner
+                .failed
+                .iter()
+                .map(|(server, _)| server.clone())
+                .collect();
+            (inner.country.clone(), tried)
         };
-        self.connect(country, avoid, now).await.map(|_| ())
+        self.connect(country, &tried, now).await.map(|_| ())
     }
 
     /// Switches to `country` (or the best server anywhere). The choice is kept only when a
     /// server there was found and the tunnel accepted it.
     pub async fn set_country(&self, country: Option<&str>, now: i64) -> DomainResult<TunnelStatus> {
         let country = country.map(str::to_ascii_uppercase);
-        self.connect(country, None, now).await?;
+        self.connect(country, &[], now).await?;
         Ok(self.status(now))
     }
 
@@ -129,15 +139,21 @@ impl TunnelService {
         self.status(now).state == TunnelState::Up
     }
 
+    /// Renew while the tunnel can carry requests to Proton.
+    pub async fn renew_connected(&self, now: i64) -> DomainResult<()> {
+        if self.ready(now) {
+            self.certified_key(now).await?;
+        }
+        Ok(())
+    }
+
     async fn connect(
         &self,
         country: Option<String>,
-        avoid: Option<String>,
+        tried: &[String],
         now: i64,
     ) -> DomainResult<Peer> {
-        let result = self
-            .try_connect(country.as_deref(), avoid.as_deref(), now)
-            .await;
+        let result = self.try_connect(country.as_deref(), tried, now).await;
         let mut inner = self.lock();
         match &result {
             Ok(peer) => {
@@ -156,11 +172,17 @@ impl TunnelService {
     async fn try_connect(
         &self,
         country: Option<&str>,
-        avoid: Option<&str>,
+        tried: &[String],
         now: i64,
     ) -> DomainResult<Peer> {
-        let key = self.certified_key(now).await?;
-        let peer = self.vpn.pick(country, avoid, now).await?;
+        let key = self.lock().key.clone();
+        let valid = certificate_valid(key.certificate_expires_at, now);
+        let key = if valid {
+            key
+        } else {
+            self.certified_key(now).await?
+        };
+        let peer = self.vpn.pick_tunnel(country, tried, now, valid).await?;
         self.driver.connect(&key.private_key, &peer)?;
         Ok(peer)
     }
@@ -197,7 +219,7 @@ impl TunnelService {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
 
@@ -211,6 +233,8 @@ mod tests {
 
     struct FakeProvider {
         certified: AtomicUsize,
+        expired: AtomicBool,
+        unreachable: AtomicBool,
     }
 
     fn server(name: &str, country: &str, score: f64) -> Server {
@@ -232,7 +256,11 @@ mod tests {
     #[async_trait]
     impl VpnProvider for FakeProvider {
         fn session(&self) -> SessionState {
-            SessionState::Active
+            if self.expired.load(Ordering::SeqCst) {
+                SessionState::Expired
+            } else {
+                SessionState::Active
+            }
         }
 
         fn validate_public_key(&self, _public_key: &str) -> DomainResult<()> {
@@ -245,6 +273,7 @@ mod tests {
                 servers: vec![
                     server("CH#1", "CH", 1.0),
                     server("CH#2", "CH", 2.0),
+                    server("CH#3", "CH", 3.0),
                     server("DE#1", "DE", 0.5),
                 ],
             })
@@ -252,6 +281,12 @@ mod tests {
 
         async fn certify(&self, _public_key: &str, device_name: &str) -> DomainResult<i64> {
             assert_eq!(device_name, TUNNEL_DEVICE_NAME);
+            if self.unreachable.load(Ordering::SeqCst) {
+                return Err(DomainError::business_rule(
+                    "Test provider is unreachable.",
+                    "PROTON_UNREACHABLE",
+                ));
+            }
             self.certified.fetch_add(1, Ordering::SeqCst);
             Ok(NOW + YEAR)
         }
@@ -322,6 +357,8 @@ mod tests {
     fn setup(country: Option<&str>) -> Setup {
         let provider = Arc::new(FakeProvider {
             certified: AtomicUsize::new(0),
+            expired: AtomicBool::new(false),
+            unreachable: AtomicBool::new(false),
         });
         let vpn = Arc::new(VpnService::new(provider.clone(), Arc::new(NoClients)).expect("vpn"));
         let driver = Arc::new(FakeDriver::default());
@@ -378,6 +415,42 @@ mod tests {
             *setup.driver.connected.lock().expect("lock"),
             ["CH#1", "CH#2"]
         );
+    }
+
+    #[tokio::test]
+    async fn uses_cached_servers_until_the_valid_certificate_can_be_renewed() {
+        let setup = setup(Some("CH"));
+        setup.tunnel.check(NOW).await.expect("first peer");
+
+        let day_340 = NOW + 340 * 24 * 60 * 60;
+        setup.provider.unreachable.store(true, Ordering::SeqCst);
+        setup
+            .tunnel
+            .check(day_340)
+            .await
+            .expect("cached peer during outage");
+        setup.provider.expired.store(true, Ordering::SeqCst);
+        setup
+            .tunnel
+            .check(day_340 + FIRST_HANDSHAKE_SECONDS)
+            .await
+            .expect("third cached peer");
+        assert_eq!(
+            *setup.driver.connected.lock().expect("lock"),
+            ["CH#1", "CH#2", "CH#3"]
+        );
+        assert_eq!(setup.provider.certified.load(Ordering::SeqCst), 1);
+
+        setup.provider.expired.store(false, Ordering::SeqCst);
+        setup.provider.unreachable.store(false, Ordering::SeqCst);
+        let restored = day_340 + FIRST_HANDSHAKE_SECONDS + 1;
+        handshake(&setup.driver, restored);
+        setup
+            .tunnel
+            .renew_connected(restored)
+            .await
+            .expect("renewed over live peer");
+        assert_eq!(setup.provider.certified.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
