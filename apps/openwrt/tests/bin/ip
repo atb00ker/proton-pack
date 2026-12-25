@@ -3,6 +3,15 @@ case "$*" in
 	'-j -4 route show table all default' | '-j -6 route show table all default')
 		printf '[{"nexthops":[{"dev":"remote"}]}]\n'
 		;;
+	'-j -4 route show table main default')
+		printf '[{"dev":"eth-wan"}]\n'
+		;;
+	'-j -4 route get 192.168.11.50' | '-j -4 route get 192.168.11.51')
+		printf '[{"dev":"br-lan"}]\n'
+		;;
+	'-j -4 route get 192.0.2.10')
+		printf '[{"dev":"eth-wan","gateway":"192.0.2.1"}]\n'
+		;;
 	'-j -4 addr show dev '*)
 		printf '[{"addr_info":[{"local":"192.168.11.1","prefixlen":24},{"local":"192.168.11.2","prefixlen":24}]}]\n'
 		;;

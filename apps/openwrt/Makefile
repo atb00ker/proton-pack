@@ -16,7 +16,7 @@ define Package/proton-pack
   CATEGORY:=Network
   SUBMENU:=VPN
   TITLE:=Proton VPN servers from a Proton Pack broker
-  DEPENDS:=+kmod-wireguard +wireguard-tools +jsonfilter +uclient-fetch +ip-full +firewall4
+  DEPENDS:=+kmod-wireguard +wireguard-tools +jsonfilter +uclient-fetch +ip-full +firewall4 +resolveip
   PKGARCH:=all
 endef
 

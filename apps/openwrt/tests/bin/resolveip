@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$*" in
+	'-4 -t 2 broker.example.test') cat "$FAKE/broker-addresses" ;;
+	'-4 -t 2 192.0.2.10') echo 192.0.2.10 ;;
+	*) exit 1 ;;
+esac

@@ -12,6 +12,7 @@ INTERVAL=60   # seconds between checks in `watch`
 PEER=protonpack_server
 TABLE=1000   # the routing table of the tunnel's interface (proton-pack.defaults)
 RULES=5300    # after tailscaled's rules (5210 to 5270), before the main table (32766)
+BROKER_RULES=5290
 LOCAL_TABLE=1001
 ROUTE_PROTOCOL=99
 DNS=10.2.0.1  # Proton's resolver, inside the tunnel
@@ -123,6 +124,7 @@ edit_config() (
 
 # connect <country or empty> <server to avoid or empty>
 connect() {
+	refresh_broker || return 1
 	query=""
 	[ -n "$1" ] && query="country=$1"
 	[ -n "$2" ] && query="${query:+$query&}avoid=$(encode "$2")"
@@ -221,6 +223,69 @@ local_devices() (
 		done | sort -u
 )
 
+# Only direct IPv4 neighbors on the selected source device get the broker exception.
+broker_addresses() (
+	ingress=$1
+	url=$(setting broker)
+	case "$url" in http://* | https://*) ;; *) return 0 ;; esac
+	authority=${url#*://}
+	authority=${authority%%[/?#]*}
+	host=${authority%%:*}
+	case "$host" in '' | -* | *[!a-zA-Z0-9_.-]*) return 0 ;; esac
+	case "$authority" in *@* | *\[* | *\]*) return 0 ;; esac
+	addresses=$(resolveip -4 -t 2 "$host" 2>/dev/null) || return 0
+	for address in $addresses; do
+		case "$address" in '' | *[!0-9.]*) continue ;; esac
+		route=$(ip -j -4 route get "$address" 2>/dev/null) || continue
+		[ "$(field "$route" '@[*].dev')" = "$ingress" ] &&
+			[ -z "$(field "$route" '@[*].gateway')" ] &&
+			[ "$(field "$route" '@[*].type')" != local ] && printf '%s\n' "$address"
+	done | sort -u
+)
+
+broker_wan_devices() (
+	defaults=$(ip -j -4 route show table main default) || return 1
+	{ field "$defaults" '@[*].dev'; field "$defaults" '@[*].nexthops[*].dev'; } |
+		while IFS= read -r device; do
+			case "$device" in lo | tailscale0 | "$1" | "$2") continue ;; esac
+			valid_device "$device" && printf '%s\n' "$device"
+		done | sort -u
+)
+
+broker_rule() {
+	ip -4 rule "$1" pref "$BROKER_RULES" iif "$2" from "$3/32" ipproto "$4" dport "$5" \
+		lookup main protocol "$ROUTE_PROTOCOL"
+}
+
+install_broker_routes() (
+	ingress=$1
+	addresses=$2
+	uplinks=$3
+	installed="$RUN_DIR/broker-rules"
+	desired=$(mktemp "$RUN_DIR/broker.XXXXXXXX") || return 1
+	trap 'rm -f -- "$desired"' EXIT
+	touch "$installed" || return 1
+	if [ -n "$uplinks" ]; then
+		for address in $addresses; do
+			printf '%s %s tcp 443\n%s %s tcp 53\n%s %s udp 53\n' \
+				"$ingress" "$address" "$ingress" "$address" "$ingress" "$address"
+		done > "$desired"
+	fi
+	while read -r device address protocol port; do
+		entry="$device $address $protocol $port"
+		if ! grep -Fxq "$entry" "$installed"; then
+			broker_rule add "$device" "$address" "$protocol" "$port" || return 1
+			printf '%s\n' "$entry" >> "$installed" || return 1
+		fi
+	done < "$desired"
+	while read -r device address protocol port; do
+		if ! grep -Fxq "$device $address $protocol $port" "$desired"; then
+			broker_rule del "$device" "$address" "$protocol" "$port" 2>/dev/null || true
+		fi
+	done < "$installed"
+	mv -f "$desired" "$installed"
+)
+
 local_routes() (
 	family=$1
 	device=$2
@@ -303,6 +368,9 @@ install_guard() (
 	ingresses=$1
 	tunnel=$2
 	devices=$3
+	broker_ingress=$4
+	addresses=$5
+	uplinks=$6
 	{
 		if nft list table inet proton_pack_router >/dev/null 2>&1; then
 			echo 'delete table inet proton_pack_router'
@@ -311,6 +379,12 @@ install_guard() (
 add table inet proton_pack_router
 add chain inet proton_pack_router forward { type filter hook forward priority -10; policy accept; }
 RULES
+		if [ -n "$addresses" ] && [ -n "$uplinks" ]; then
+			guard_set broker_hosts ipv4_addr "$addresses"
+			guard_set broker_uplinks ifname "$uplinks"
+			printf 'add rule inet proton_pack_router forward iifname "%s" ip saddr @broker_hosts oifname @broker_uplinks tcp dport { 53, 443 } accept\n' "$broker_ingress"
+			printf 'add rule inet proton_pack_router forward iifname "%s" ip saddr @broker_hosts oifname @broker_uplinks udp dport 53 accept\n' "$broker_ingress"
+		fi
 		for ingress in $ingresses; do
 			printf 'add rule inet proton_pack_router forward iifname "%s" oifname != { "%s", "tailscale0"' "$ingress" "$tunnel"
 			for device in $devices; do
@@ -320,6 +394,31 @@ RULES
 		done
 	} | nft -f -
 )
+
+set_members() (
+	type=$1
+	separator=
+	for item in $2; do
+		printf '%s' "$separator"
+		if [ "$type" = ifname ]; then
+			printf '"%s"' "$item"
+		else
+			printf '%s' "$item"
+		fi
+		separator=', '
+	done
+)
+
+guard_set() {
+	printf 'add set inet proton_pack_router %s { type %s; }\n' "$1" "$2"
+	printf 'add element inet proton_pack_router %s { %s }\n' "$1" "$(set_members "$2" "$3")"
+}
+
+fw4_set() {
+	printf 'set %s { type %s;' "$1" "$2"
+	[ -z "$3" ] || printf ' elements = { %s };' "$(set_members "$2" "$3")"
+	printf ' }'
+}
 
 guarded_devices() {
 	nft list chain inet proton_pack_router forward 2>/dev/null |
@@ -342,11 +441,15 @@ stage_fw4_includes() {
 	write_fw4_include fw4-devices.nft \
 		"define protonpack_source = \"$1\"" \
 		"define protonpack_tunnel = \"$2\"" \
-		"define protonpack_dns = $DNS" &&
+		"define protonpack_dns = $DNS" \
+		"$(fw4_set protonpack_brokers ipv4_addr "$3")" \
+		"$(fw4_set protonpack_uplinks ifname "$4")" &&
 		write_fw4_include fw4-forward.nft \
-			"iifname \$protonpack_source oifname \$protonpack_tunnel ct state { new, established, related } accept" &&
+			"iifname \$protonpack_source oifname \$protonpack_tunnel ct state { new, established, related } accept" \
+			"iifname \$protonpack_source ip saddr @protonpack_brokers oifname @protonpack_uplinks tcp dport { 53, 443 } accept" \
+			"iifname \$protonpack_source ip saddr @protonpack_brokers oifname @protonpack_uplinks udp dport 53 accept" &&
 		write_fw4_include fw4-dns4.nft \
-			"iifname \$protonpack_source meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 dnat ip to \$protonpack_dns" &&
+			"iifname \$protonpack_source ip saddr != @protonpack_brokers meta l4proto { tcp, udp } th dport 53 dnat ip to \$protonpack_dns" &&
 		write_fw4_include fw4-dns6.nft \
 			"iifname \$protonpack_source meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 reject with icmpv6 type admin-prohibited"
 }
@@ -377,9 +480,20 @@ refresh_policy() (
 		say "Disable firewall flow offloading before enabling Proton Pack routing."
 		return 1
 	fi
+	addresses=$(broker_addresses "$ingress")
+	uplinks=
+	if [ -n "$addresses" ]; then
+		uplinks=$(broker_wan_devices "$ingress" "$tunnel") || return 1
+	fi
+	broker_policy=$(printf 'device: %s\nbroker: %s\nuplink: %s\n' "$ingress" "$addresses" "$uplinks")
+	if [ "${2:-}" = broker ] && [ ! -f "$RUN_DIR/firewall-reload-needed" ] &&
+		[ "$(cat "$RUN_DIR/broker-policy" 2>/dev/null)" = "$broker_policy" ]; then
+		return 0
+	fi
 	devices=$(local_devices "$ingress" "$tunnel") || return 1
 	guarded=$({ guarded_devices; printf '%s\n' "$ingress"; } | sort -u)
-	install_guard "$guarded" "$tunnel" "$devices" || return 1
+	install_guard "$guarded" "$tunnel" "$devices" "$ingress" "$addresses" "$uplinks" || return 1
+	install_broker_routes "$ingress" "$addresses" "$uplinks" || return 1
 	desired_routes=$(mktemp "$RUN_DIR/routes.XXXXXXXX") || return 1
 	trap 'rm -f -- "$desired_routes"' EXIT
 	for device in $devices; do
@@ -387,15 +501,16 @@ refresh_policy() (
 		local_routes 6 "$device"
 	done > "$desired_routes"
 	install_local_routes "$ingress" "$desired_routes" || return 1
-	stage_fw4_includes "$ingress" "$tunnel" || return 1
+	stage_fw4_includes "$ingress" "$tunnel" "$addresses" "$uplinks" || return 1
 	if [ "${1:-}" = finalize ]; then
 		if [ -f "$RUN_DIR/firewall-reload-needed" ]; then
 			reload_firewall || return 1
 		fi
 		if [ "$guarded" != "$ingress" ]; then
-			install_guard "$ingress" "$tunnel" "$devices" || return 1
+			install_guard "$ingress" "$tunnel" "$devices" "$ingress" "$addresses" "$uplinks" || return 1
 		fi
 	fi
+	printf '%s\n' "$broker_policy" > "$RUN_DIR/broker-policy"
 )
 
 refresh_routing() (
@@ -404,19 +519,25 @@ refresh_routing() (
 	# not wait on it because network reload may still be delivering events.
 	routing_lock -n || return 0
 	if [ -f "$RUN_DIR/apply-pending" ]; then
-		refresh_policy
+		refresh_policy pending "${1:-}"
 	else
-		refresh_policy finalize
+		refresh_policy finalize "${1:-}"
 	fi
 )
 
+refresh_broker() {
+	[ -f "$RUN_DIR/broker-policy" ] || return 0
+	refresh_routing broker
+}
+
 stop_routing() {
 	clear_local_routes || return 1
+	install_broker_routes '' '' '' || return 1
 	if nft list table inet proton_pack_router >/dev/null 2>&1; then
 		nft delete table inet proton_pack_router || return 1
 	fi
 	rm -f "$RUN_DIR/fw4-devices.nft" "$RUN_DIR/fw4-forward.nft" "$RUN_DIR/fw4-dns4.nft" \
-		"$RUN_DIR/fw4-dns6.nft" "$RUN_DIR/firewall-reload-needed"
+		"$RUN_DIR/fw4-dns6.nft" "$RUN_DIR/firewall-reload-needed" "$RUN_DIR/broker-policy"
 }
 
 # The firewall zone that holds network <name>.
@@ -579,7 +700,8 @@ check() {
 	elif [ "$rotate" -gt 0 ] && [ $((now - since)) -ge $((rotate * 3600)) ]; then
 		say "Rotating away from $server."
 	else
-		return 0
+		refresh_broker
+		return
 	fi
 	connect "$country" "$server"
 }

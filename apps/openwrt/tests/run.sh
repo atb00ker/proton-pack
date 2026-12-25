@@ -303,7 +303,7 @@ expect_eq "$(get firewall.protonpack_forward.src)$(get firewall.protonpack_dns.s
 grep -q 'define protonpack_source = "br-guest"' "$PROTONPACK_RUN_DIR/fw4-devices.nft" || fail "DNS source device"
 grep -Fq "iifname \$protonpack_source oifname \$protonpack_tunnel" "$PROTONPACK_RUN_DIR/fw4-forward.nft" ||
 	fail "forwarding should match both devices"
-grep -Fq "iifname \$protonpack_source meta nfproto ipv4" "$PROTONPACK_RUN_DIR/fw4-dns4.nft" ||
+grep -Fq "iifname \$protonpack_source ip saddr != @protonpack_brokers" "$PROTONPACK_RUN_DIR/fw4-dns4.nft" ||
 	fail "IPv4 DNS should match the source device"
 grep -Fq "iifname \$protonpack_source meta nfproto ipv6" "$PROTONPACK_RUN_DIR/fw4-dns6.nft" ||
 	fail "IPv6 DNS should match the source device"
@@ -354,6 +354,39 @@ if grep -q '^[a-z]*\.protonpack_' "$PROTONPACK_UCI_CONFIG_DIR/network" "$PROTONP
 fi
 [ ! -f "$FAKE/guard" ] || fail "forward guard left after turning off"
 [ ! -f "$PROTONPACK_RUN_DIR/fw4-devices.nft" ] || fail "firewall include left after turning off"
+
+# A broker on the protected device gets only its current HTTPS and DNS exception.
+reset
+echo 'proton-pack.main.broker=http://broker.example.test:3000' >>"$FAKE/uci"
+printf '192.168.11.50\n192.0.2.10\n' >"$FAKE/broker-addresses"
+run apply
+expect_eq "$code" 0 "cold-start broker policy"
+expect_eq "$(grep -c 'rule add pref 5290 iif br-lan from 192.168.11.50/32' "$FAKE/log")" 3 "broker route count"
+grep -q 'ipproto tcp dport 443 lookup main' "$FAKE/log" || fail "broker HTTPS missing"
+grep -q 'ipproto tcp dport 53 lookup main' "$FAKE/log" || fail "broker TCP DNS missing"
+grep -q 'ipproto udp dport 53 lookup main' "$FAKE/log" || fail "broker UDP DNS missing"
+grep -q 'ip saddr @broker_hosts oifname @broker_uplinks tcp dport { 53, 443 } accept' "$FAKE/guard" ||
+	fail "broker HTTPS/DNS guard exception is too broad or missing"
+grep -q 'add element inet proton_pack_router broker_uplinks { "eth-wan" }' "$FAKE/guard" ||
+	fail "broker may only leave through a WAN device"
+if grep -q '192.0.2.10' "$FAKE/guard"; then fail "broker exception added for a routed address"; fi
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run connect
+expect_eq "$code" 0 "broker connection on protected LAN"
+expect_eq "$(grep -c 'rule add pref 5290' "$FAKE/log")" 3 "unchanged broker rules"
+echo 1005 >"$FAKE/handshake"
+echo 1010 >"$FAKE/now"
+printf '192.168.11.51\n' >"$FAKE/broker-addresses"
+run check
+expect_eq "$code" 0 "broker hostname refresh during a healthy tunnel"
+expect_eq "$(grep -c 'rule del pref 5290 iif br-lan from 192.168.11.50/32' "$FAKE/log")" 3 "old broker rules removed"
+grep -q '192.168.11.51' "$PROTONPACK_RUN_DIR/fw4-devices.nft" || fail "new broker address missing from fw4"
+if grep -q '192.168.11.50' "$FAKE/guard"; then fail "old broker address still permitted"; fi
+: >"$FAKE/broker-addresses"
+run check
+expect_eq "$code" 0 "temporary broker resolution failure"
+expect_eq "$(grep -c 'rule del pref 5290 iif br-lan from 192.168.11.51/32' "$FAKE/log")" 3 "unresolved broker rules removed"
+if grep -q 'broker_hosts' "$FAKE/guard"; then fail "unresolved broker retained a bypass"; fi
 
 # Own writes must never commit or discard an operator's staged changes.
 reset

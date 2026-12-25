@@ -10,7 +10,7 @@
 | `files/proton-pack.defaults` | `/etc/uci-defaults/90-proton-pack` | First install: interface `proton` with a new key and its own routing table, firewall zone `proton` |
 | `files/proton-pack.iface` | `/etc/hotplug.d/iface/99-proton-pack` | Refreshes routing when interfaces or their addresses change |
 
-Dependencies are `kmod-wireguard`, `wireguard-tools`, `ip-full`, `firewall4`, `jsonfilter` and `uclient-fetch`. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`).
+Dependencies are `kmod-wireguard`, `wireguard-tools`, `ip-full`, `firewall4`, `resolveip`, `jsonfilter` and `uclient-fetch`. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`).
 
 ## Install
 
@@ -25,7 +25,7 @@ Without the SDK, install the dependencies on the router and copy the files by ha
 
 ```bash
 # on the router (opkg on OpenWrt 24.10 and older, apk from 25.12)
-opkg update && opkg install kmod-wireguard wireguard-tools ip-full firewall4
+opkg update && opkg install kmod-wireguard wireguard-tools ip-full firewall4 resolveip
 # from a computer with this repository
 scp apps/openwrt/files/proton-pack root@router:/usr/sbin/proton-pack
 scp apps/openwrt/files/proton-pack.config root@router:/etc/config/proton-pack
@@ -90,6 +90,8 @@ proton-pack status
 | Firewall4 DNS includes | The source device's IPv4 DNS goes to Proton's resolver in the tunnel and its access to the router's IPv6 DNS is closed |
 
 The priorities come after the rules of `tailscaled` (5210 to 5270), so tailnet addresses use `tailscale0` when the router also runs Tailscale.
+
+When the broker is on the source network, its current local IPv4 addresses can reach the WAN on TCP 443 and TCP or UDP 53. This lets the broker contact Proton and resolve names while the tunnel is down. Its DNS requests skip the tunnel DNS redirect. The router resolves the broker again before fetching a peer and during its regular checks, so changes to the broker hostname or address update the exception. Other source devices remain subject to the tunnel routing and forward guard.
 
 The local table uses routes on static local interfaces, including delegated IPv6 routes and configured static routes through those devices. To include a local interface with another protocol, use `uci add_list proton-pack.main.local_network=iot` with its logical network name. Keep uplinks out of this list. The router refreshes these exceptions when interfaces change.
 
