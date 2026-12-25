@@ -60,6 +60,6 @@ Space Grotesk for headings and Inter for body text. The wordmark is Inter Displa
 - Use the files as they are: no stretching, rotating, outlines, shadows or extra gradients. The gradient in the shield is part of the mark.
 - On dark backgrounds use the on-dark icon and the `-white` lockup and wordmark.
 
-## Trademark
+## Branding Permissions
 
-The Proton Pack logo™ is a trademark of this project. The repository's license does not cover it or the image files in this folder, and nobody may use them for another project. See [TRADEMARKS.md](../../TRADEMARKS.md).
+See [BRANDING.md](../../BRANDING.md) for logo and icon reuse, including in forks.
