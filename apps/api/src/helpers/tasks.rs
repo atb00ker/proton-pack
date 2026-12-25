@@ -17,12 +17,21 @@ pub fn now() -> i64 {
 }
 
 /// Runs forever; the first round starts immediately.
-pub async fn maintain(vpn: Arc<VpnService>, interval: Duration) {
+pub async fn maintain(
+    vpn: Arc<VpnService>,
+    tunnel: Option<Arc<TunnelController>>,
+    interval: Duration,
+) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
         if refresh(&vpn).await {
+            if let Some(tunnel) = &tunnel
+                && let Err(error) = tunnel.renew_connected().await
+            {
+                tracing::warn!(code = error.code(), "api.tunnel.certificate.renew.failed");
+            }
             renew(&vpn).await;
         }
     }

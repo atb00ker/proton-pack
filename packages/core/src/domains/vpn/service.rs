@@ -99,8 +99,28 @@ impl VpnService {
         avoid: Option<&str>,
         now: i64,
     ) -> DomainResult<Peer> {
+        let current = self.registered_client(client)?;
+        if certificate_valid(current.certificate_expires_at, now) && self.has_snapshot() {
+            return self.read_snapshot(|catalog| catalog.pick(country, avoid));
+        }
         self.ensure_certificate(client, now).await?;
         self.pick(country, avoid, now).await
+    }
+
+    pub(crate) async fn pick_tunnel(
+        &self,
+        country: Option<&str>,
+        tried: &[String],
+        now: i64,
+        cached_allowed: bool,
+    ) -> DomainResult<Peer> {
+        if !cached_allowed {
+            self.require_session()?;
+        }
+        if !self.has_snapshot() {
+            self.refresh(now).await?;
+        }
+        self.read_snapshot(|catalog| catalog.pick_excluding(country, tried))
     }
 
     /// The best server in `country` (or anywhere), avoiding `avoid`; loads the server list on
@@ -185,16 +205,7 @@ impl VpnService {
 
     async fn ensure_certificate(&self, requested: &Client, now: i64) -> DomainResult<bool> {
         self.require_session()?;
-        let Some(client) = self
-            .clients
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|client| client.token_hash == requested.token_hash)
-            .cloned()
-        else {
-            return Err(DomainError::not_found("Client", &requested.name));
-        };
+        let client = self.registered_client(requested)?;
         if !needs_certificate(&client, now) {
             return Ok(false);
         }
@@ -222,6 +233,16 @@ impl VpnService {
         self.store.save(&updated)?;
         *clients = updated;
         Ok(true)
+    }
+
+    fn registered_client(&self, requested: &Client) -> DomainResult<Client> {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|client| client.token_hash == requested.token_hash)
+            .cloned()
+            .ok_or_else(|| DomainError::not_found("Client", &requested.name))
     }
 
     fn require_session(&self) -> DomainResult<()> {
@@ -274,6 +295,10 @@ pub fn certificate_due(expires_at: Option<i64>, now: i64) -> bool {
     expires_at.is_none_or(|expires_at| expires_at - now < CERTIFICATE_RENEWAL_SECONDS)
 }
 
+pub(crate) fn certificate_valid(expires_at: Option<i64>, now: i64) -> bool {
+    expires_at.is_some_and(|expires_at| expires_at > now)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -289,13 +314,18 @@ mod tests {
 
     struct FakeProvider {
         session: SessionState,
+        expired: AtomicBool,
         certified: AtomicUsize,
     }
 
     #[async_trait]
     impl VpnProvider for FakeProvider {
         fn session(&self) -> SessionState {
-            self.session
+            if self.expired.load(Ordering::SeqCst) {
+                SessionState::Expired
+            } else {
+                self.session
+            }
         }
 
         fn validate_public_key(&self, _public_key: &str) -> DomainResult<()> {
@@ -355,6 +385,7 @@ mod tests {
     fn setup(session: SessionState) -> (VpnService, Arc<FakeProvider>, Arc<MemoryStore>) {
         let provider = Arc::new(FakeProvider {
             session,
+            expired: AtomicBool::new(false),
             certified: AtomicUsize::new(0),
         });
         let store = Arc::new(MemoryStore::default());
@@ -379,6 +410,29 @@ mod tests {
             store.load().expect("load")[0].certificate_expires_at,
             Some(YEAR)
         );
+    }
+
+    #[tokio::test]
+    async fn cached_peers_only_need_a_session_after_the_client_certificate_expires() {
+        let (service, provider, _) = setup(SessionState::Active);
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        service
+            .peer(&client, None, None, 0)
+            .await
+            .expect("initial peer");
+        provider.expired.store(true, Ordering::SeqCst);
+        service
+            .peer(&client, None, None, YEAR - 1)
+            .await
+            .expect("cached peer");
+        let error = service
+            .peer(&client, None, None, YEAR)
+            .await
+            .expect_err("certificate expired");
+        assert_eq!(error.code(), "SESSION_EXPIRED");
+        assert_eq!(provider.certified.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -76,6 +76,27 @@ impl Catalog {
     /// The best-scored usable server, in `country` when given, avoiding `avoid` (the server the
     /// client is leaving) unless it is the only one.
     pub fn pick(&self, country: Option<&str>, avoid: Option<&str>) -> DomainResult<Peer> {
+        self.pick_preferred(country, |name| Some(name) != avoid, true)
+    }
+
+    pub(crate) fn pick_excluding(
+        &self,
+        country: Option<&str>,
+        tried: &[String],
+    ) -> DomainResult<Peer> {
+        self.pick_preferred(
+            country,
+            |name| !tried.iter().any(|failed| failed == name),
+            false,
+        )
+    }
+
+    fn pick_preferred(
+        &self,
+        country: Option<&str>,
+        preferred: impl Fn(&str) -> bool,
+        allow_fallback: bool,
+    ) -> DomainResult<Peer> {
         let country = country.map(str::to_ascii_uppercase);
         if let Some(code) = &country
             && !self.servers.iter().any(|server| &server.country == code)
@@ -95,14 +116,16 @@ impl Catalog {
             .collect();
         let preferred = candidates
             .iter()
-            .filter(|server| Some(server.name.as_str()) != avoid)
+            .filter(|server| preferred(&server.name))
             .min_by(|left, right| left.score.total_cmp(&right.score));
-        let server = preferred.or_else(|| candidates.first()).ok_or_else(|| {
-            DomainError::business_rule(
-                "No Proton server is available for this request right now.",
-                "NO_SERVER_AVAILABLE",
-            )
-        })?;
+        let server = preferred
+            .or_else(|| candidates.first().filter(|_| allow_fallback))
+            .ok_or_else(|| {
+                DomainError::business_rule(
+                    "No Proton server is available for this request right now.",
+                    "NO_SERVER_AVAILABLE",
+                )
+            })?;
         let endpoint = &server.endpoints[0];
         Ok(Peer {
             server_name: server.name.clone(),
