@@ -30,6 +30,7 @@ defguard_wireguard_rs = { version = "0.12.7", default-features = false }
 getrandom = "0.4.4"
 hmac = "0.13.0"
 netlink-packet-core = "0.9"
+netlink-packet-netfilter = "0.4"
 netlink-packet-route = "0.34"
 netlink-sys = "0.9"
 http-body-util = "0.1.3"

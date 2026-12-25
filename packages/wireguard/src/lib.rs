@@ -7,6 +7,7 @@
 //! Switching servers swaps the peer on the same interface, and a dead peer holds traffic
 //! instead of letting it out around the tunnel.
 
+mod firewall;
 mod routes;
 
 use std::fs;
@@ -33,6 +34,7 @@ const SRC_VALID_MARK: &str = "/proc/sys/net/ipv4/conf/all/src_valid_mark";
 struct Interface {
     api: WGApi<Kernel>,
     peer_key: Key,
+    usable: bool,
 }
 
 pub struct KernelTunnel {
@@ -107,16 +109,30 @@ impl TunnelDriver for KernelTunnel {
 
     fn connect(&self, private_key: &str, peer: &Peer) -> DomainResult<()> {
         let wireguard_peer = wireguard_peer(peer)?;
+        let Some(SocketAddr::V4(endpoint)) = wireguard_peer.endpoint else {
+            return Err(DomainError::internal(
+                "wireguard.peer.endpoint.invalid",
+                "expected IPv4 endpoint",
+            ));
+        };
         let mut interface = self
             .interface
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Close the old peer's exception before changing the interface. An unsuccessful
+        // change leaves the chain in place and the tunnel out of readiness.
+        if let Some(current) = interface.as_mut() {
+            current.usable = false;
+        }
+        firewall::apply(&self.name, &self.local_networks, None)
+            .map_err(|error| DomainError::internal("wireguard.firewall.configure.failed", error))?;
         match interface.as_mut() {
             None => {
                 let api = self.create(private_key, &wireguard_peer)?;
                 *interface = Some(Interface {
                     api,
                     peer_key: wireguard_peer.public_key,
+                    usable: false,
                 });
             }
             Some(current) => {
@@ -137,6 +153,24 @@ impl TunnelDriver for KernelTunnel {
                 }
             }
         }
+        let current = interface.as_mut().ok_or_else(|| {
+            DomainError::internal("wireguard.interface.open.failed", "interface unavailable")
+        })?;
+        let mark = current
+            .api
+            .read_interface_data()
+            .map_err(|error| DomainError::internal("wireguard.interface.read.failed", error))?
+            .fwmark
+            .filter(|mark| *mark != 0)
+            .ok_or_else(|| {
+                DomainError::internal(
+                    "wireguard.firewall.mark.missing",
+                    "WireGuard mark unavailable",
+                )
+            })?;
+        firewall::apply(&self.name, &self.local_networks, Some((mark, endpoint)))
+            .map_err(|error| DomainError::internal("wireguard.firewall.configure.failed", error))?;
+        current.usable = true;
         Ok(())
     }
 
@@ -145,7 +179,7 @@ impl TunnelDriver for KernelTunnel {
             .interface
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(current) = interface.as_ref() else {
+        let Some(current) = interface.as_ref().filter(|current| current.usable) else {
             return Ok(Traffic::default());
         };
         let host = current

@@ -86,6 +86,7 @@ services:
   downloader:
     image: example/downloader
     network_mode: "service:protonvpn"
+    cap_drop: [NET_RAW]
     depends_on:
       protonvpn:
         condition: service_healthy
@@ -102,10 +103,11 @@ The settings the tunnel needs, and why.
 | `net.ipv4.conf.all.src_valid_mark: 1` | Lets replies to the tunnel's own marked packets through; the container cannot set it itself |
 | `dns` | A public resolver, reached through the tunnel once it is up. Proton's resolver `10.2.0.1` answers only inside the tunnel, so the first sign-in and server list could not resolve Proton's API with it |
 | `condition: service_healthy` | The health check (`/server health`, built into the image) passes only while handshakes are fresh, so joined containers start once traffic flows through Proton |
+| `cap_drop: [NET_RAW]` | Apply this to each joined container to prevent raw Ethernet frames from bypassing the namespace's IP output firewall |
 
-The host needs the WireGuard kernel module (Linux 5.6 and later include it). The interface is `proton0` with the address `10.2.0.2/32`; all traffic but WireGuard's own packets goes into it, except the networks in `PROTONPACK_LOCAL_NETWORKS`, which keep the published API reachable from the LAN. Keep IPv6 off on the container's network (Docker's default): Proton hands out IPv4 addresses only.
+The host needs WireGuard (Linux 5.6 and later include it) and inet nftables support. The interface is `proton0` with the address `10.2.0.2/32`. The output firewall admits the tunnel interface, loopback, and the networks in `PROTONPACK_LOCAL_NETWORKS`, which keep the published API reachable from the LAN. WireGuard's marked UDP packets are admitted only for the current peer address and port.
 
-Run `docker exec -it protonvpn /server login` once, as for the router API. The tunnel connects within 15 seconds of a valid session and moves to another server in the same country when handshakes stop for three minutes. Once it was up, a dead server holds traffic instead of sending it around the tunnel, and stopping the container keeps the interface in the shared network, so joined containers lose their connection rather than leak. Before the first connection, traffic of the container itself goes out directly; the health check keeps joined containers from starting in that window.
+Run `docker exec -it protonvpn /server login` once, as for the router API. The tunnel connects within 15 seconds of a valid session and moves to another server in the same country when handshakes stop for three minutes. The firewall is installed before configuring the first peer. It remains in the network namespace during peer changes and when the broker process exits. Until the broker can choose its first peer, traffic of the container itself goes out directly. Use the health check to delay starting joined containers until the tunnel is up.
 
 Check or switch the tunnel with the administrator token.
 
