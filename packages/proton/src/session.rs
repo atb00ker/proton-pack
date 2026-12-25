@@ -1,12 +1,14 @@
 //! The stored Proton session: a file in the state volume, readable by the container user only.
 
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProtonError;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub uid: String,
@@ -36,9 +38,70 @@ impl Session {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), ProtonError> {
+        self.replace(path).map(|_| ())
+    }
+
+    /// Publishes an interactive sign-in and returns the session it replaced.
+    pub fn replace(&self, path: &Path) -> Result<Option<Self>, ProtonError> {
+        let _lock = lock(path)?;
+        let previous = Self::load(path)?;
+        self.write(path)?;
+        Ok(previous)
+    }
+
+    /// Saves refreshed credentials only if no other process changed the stored session.
+    pub(crate) fn save_if(
+        &self,
+        path: &Path,
+        expected: Option<&Self>,
+    ) -> Result<bool, ProtonError> {
+        let _lock = lock(path)?;
+        if Self::load(path)?.as_ref() != expected {
+            return Ok(false);
+        }
+        self.write(path)?;
+        Ok(true)
+    }
+
+    /// A concurrent sign-in wins over a logout for the previous session.
+    pub fn remove(&self, path: &Path) -> Result<bool, ProtonError> {
+        let _lock = lock(path)?;
+        let Some(current) = Self::load(path)? else {
+            return Ok(true);
+        };
+        if current.uid != self.uid {
+            return Ok(false);
+        }
+        std::fs::remove_file(path).map_err(ProtonError::File)?;
+        Ok(true)
+    }
+
+    fn write(&self, path: &Path) -> Result<(), ProtonError> {
         let bytes = serde_json::to_vec(self).map_err(ProtonError::Json)?;
         proton_pack_state::write_private(path, &bytes).map_err(ProtonError::File)
     }
+}
+
+fn lock(path: &Path) -> Result<File, ProtonError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(ProtonError::File)?;
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_extension("lock"))
+        .map_err(ProtonError::File)?;
+    file.lock().map_err(ProtonError::File)?;
+    Ok(file)
 }
 
 #[cfg(test)]

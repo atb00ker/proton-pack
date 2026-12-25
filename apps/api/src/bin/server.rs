@@ -1,5 +1,5 @@
 //! The `protonvpn` container entry point: `server` runs the router API and the tunnel,
-//! `server login` signs in to Proton interactively, `server health` is the health check.
+//! `server login` and `server logout` manage sign-in, and `server health` is the health check.
 
 use std::process::ExitCode;
 
@@ -16,8 +16,9 @@ async fn main() -> Result<ExitCode, BoxError> {
     match (args.next(), args.next()) {
         (None, None) => Ok(run().await),
         (Some(command), None) if command == "login" => Ok(login::run().await),
+        (Some(command), None) if command == "logout" => Ok(login::logout().await),
         (Some(command), None) if command == "health" => Ok(probe::run().await),
-        _ => Err("usage: server [login | health]".into()),
+        _ => Err("usage: server [login | logout | health]".into()),
     }
 }
 

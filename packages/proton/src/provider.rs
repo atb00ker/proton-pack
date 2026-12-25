@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::api::{Credentials, ProtonApi};
 use crate::error::ProtonError;
 use crate::keys::ed25519_pem;
-use crate::login::{refresh, sign_in, submit_code};
+use crate::login::{refresh, revoke, sign_in, submit_code};
 use crate::session::Session;
 use crate::totp;
 
@@ -34,9 +34,14 @@ pub struct Relogin {
 pub struct ProtonProvider {
     api: ProtonApi,
     path: PathBuf,
-    session: tokio::sync::Mutex<Option<Session>>,
+    session: tokio::sync::Mutex<SessionCache>,
     state: Mutex<SessionState>,
     relogin: Option<Relogin>,
+}
+
+struct SessionCache {
+    stored: Option<Session>,
+    active: Option<Session>,
 }
 
 impl ProtonProvider {
@@ -55,7 +60,10 @@ impl ProtonProvider {
         Ok(Self {
             api,
             path,
-            session: tokio::sync::Mutex::new(session),
+            session: tokio::sync::Mutex::new(SessionCache {
+                stored: session.clone(),
+                active: session,
+            }),
             state: Mutex::new(state),
             relogin,
         })
@@ -63,6 +71,22 @@ impl ProtonProvider {
 
     fn set_state(&self, state: SessionState) {
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    fn reload(&self, cache: &mut SessionCache) -> Result<(), ProtonError> {
+        // The atomic rename makes ordinary reads consistent. Retain the in-memory token if
+        // a refresh succeeded but the state file could not be updated.
+        let stored = Session::load(&self.path)?;
+        if stored != cache.stored {
+            cache.active = stored.clone();
+            cache.stored = stored;
+            self.set_state(if cache.active.is_some() {
+                SessionState::Active
+            } else {
+                SessionState::LoggedOut
+            });
+        }
+        Ok(())
     }
 
     /// Sends an authenticated request, refreshing or signing in again once on `401`.
@@ -73,7 +97,8 @@ impl ProtonProvider {
         body: Option<&Value>,
     ) -> Result<T, ProtonError> {
         let mut guard = self.session.lock().await;
-        let Some(session) = guard.clone() else {
+        self.reload(&mut guard)?;
+        let Some(session) = guard.active.clone() else {
             return Err(ProtonError::Unauthorized);
         };
         match self.send(&session, method.clone(), path, body).await {
@@ -81,13 +106,36 @@ impl ProtonProvider {
             other => return other,
         }
 
-        let renewed = self.renew(&session).await?;
+        let renewed = match self.renew(&session).await {
+            Ok(renewed) => renewed,
+            Err(error) => {
+                self.reload(&mut guard)?;
+                return match guard.active.as_ref().filter(|current| *current != &session) {
+                    Some(current) => self.send(current, method, path, body).await,
+                    None => Err(error),
+                };
+            }
+        };
         // Proton accepts a refresh token once, so keep the new one even when saving fails.
-        *guard = Some(renewed.clone());
+        guard.active = Some(renewed.clone());
         self.set_state(SessionState::Active);
-        renewed.save(&self.path)?;
-        tracing::info!("proton.session.renewed");
-        self.send(&renewed, method, path, body).await
+        if renewed.save_if(&self.path, guard.stored.as_ref())? {
+            guard.stored = Some(renewed.clone());
+            tracing::info!("proton.session.renewed");
+            return self.send(&renewed, method, path, body).await;
+        }
+
+        self.reload(&mut guard)?;
+        if guard
+            .active
+            .as_ref()
+            .is_none_or(|current| current.uid != renewed.uid)
+            && let Err(error) = revoke(&self.api, &renewed).await
+        {
+            tracing::warn!(reason = %error, "proton.session.revoke.failed");
+        }
+        let current = guard.active.as_ref().ok_or(ProtonError::Unauthorized)?;
+        self.send(current, method, path, body).await
     }
 
     /// New tokens from the refresh token, or from signing in again when that is configured. The
@@ -233,27 +281,10 @@ fn certificate_public_key(public_key: &str) -> DomainResult<String> {
 #[async_trait]
 impl VpnProvider for ProtonProvider {
     fn session(&self) -> SessionState {
-        let state = *self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state == SessionState::Active {
-            return state;
+        if let Ok(mut guard) = self.session.try_lock() {
+            _ = self.reload(&mut guard);
         }
-        // The login command writes a new session file while the server runs; pick it up.
-        let Ok(mut guard) = self.session.try_lock() else {
-            return state;
-        };
-        match Session::load(&self.path) {
-            Ok(Some(stored))
-                if guard
-                    .as_ref()
-                    .is_none_or(|known| known.refresh_token != stored.refresh_token) =>
-            {
-                *guard = Some(stored);
-                self.set_state(SessionState::Active);
-                tracing::info!("proton.session.loaded");
-                SessionState::Active
-            }
-            _ => state,
-        }
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn validate_public_key(&self, public_key: &str) -> DomainResult<()> {
@@ -303,8 +334,8 @@ impl VpnProvider for ProtonProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
 
     use super::*;
     use crate::api::ApiConfig;
@@ -344,9 +375,107 @@ mod tests {
             user_agent: "test".to_owned(),
         })
         .expect("client");
-        let provider = ProtonProvider::new(api, path.clone(), None).expect("provider");
-        std::fs::remove_file(path).expect("cleanup");
+        ProtonProvider::new(api, path, None).expect("provider")
+    }
+
+    fn fixture_cleanup(provider: &ProtonProvider) {
+        std::fs::remove_file(&provider.path).expect("remove session");
+        std::fs::remove_file(provider.path.with_extension("lock")).expect("remove lock");
+    }
+
+    fn request(mut stream: &TcpStream) -> String {
+        let mut reader = BufReader::new(&mut stream);
+        let mut headers = String::new();
+        loop {
+            let before = headers.len();
+            if reader.read_line(&mut headers).expect("header") == 0 || &headers[before..] == "\r\n"
+            {
+                return headers.to_ascii_lowercase();
+            }
+        }
+    }
+
+    fn respond(mut stream: &TcpStream, status: &str, body: &str) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("response");
+    }
+
+    fn replacement() -> Session {
+        Session {
+            uid: "new-uid".to_owned(),
+            access_token: "new-access".to_owned(),
+            refresh_token: "new-refresh".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn uses_an_interactive_sign_in_on_the_next_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let provider = provider(
+            "replacement",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        replacement().replace(&provider.path).expect("replace");
+        let upstream = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("connection");
+            let headers = request(&socket);
+            assert!(headers.contains("authorization: bearer new-access\r\n"));
+            respond(&socket, "200 OK", r#"{"Code":1000}"#);
+        });
         provider
+            .call::<Value>(Method::GET, "/vpn/v2", None)
+            .await
+            .expect("new session used");
+        upstream.join().expect("stand-in");
+        fixture_cleanup(&provider);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_in_flight_cannot_overwrite_an_interactive_sign_in() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let provider = provider(
+            "refresh-race",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        let path = provider.path.clone();
+        let upstream = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("connection");
+            assert!(request(&socket).contains("authorization: bearer access\r\n"));
+            respond(&socket, "401 Unauthorized", "{}");
+            let (socket, _) = listener.accept().expect("refresh");
+            assert!(request(&socket).starts_with("post /auth/refresh "));
+            replacement().replace(&path).expect("interactive sign-in");
+            respond(
+                &socket,
+                "200 OK",
+                r#"{"Code":1000,"AccessToken":"old-updated","RefreshToken":"old-refresh"}"#,
+            );
+
+            let (socket, _) = listener.accept().expect("end old session");
+            let headers = request(&socket);
+            assert!(headers.starts_with("delete /auth "));
+            assert!(headers.contains("authorization: bearer old-updated\r\n"));
+            respond(&socket, "200 OK", r#"{"Code":1000}"#);
+
+            let (socket, _) = listener.accept().expect("retry");
+            assert!(request(&socket).contains("authorization: bearer new-access\r\n"));
+            respond(&socket, "200 OK", r#"{"Code":1000}"#);
+        });
+
+        provider
+            .call::<Value>(Method::GET, "/vpn/v2", None)
+            .await
+            .expect("retried with new session");
+        upstream.join().expect("stand-in");
+        assert_eq!(
+            Session::load(&provider.path).expect("read"),
+            Some(replacement())
+        );
+        fixture_cleanup(&provider);
     }
 
     #[tokio::test]
@@ -361,6 +490,7 @@ mod tests {
         let error = provider.catalog().await.expect_err("refresh fails");
         assert!(!error.to_string().contains("no longer accepts"), "{error}");
         assert_eq!(provider.session(), SessionState::Active);
+        fixture_cleanup(&provider);
     }
 
     #[tokio::test]
@@ -377,6 +507,7 @@ mod tests {
         );
         provider.catalog().await.expect_err("refresh refused");
         assert_eq!(provider.session(), SessionState::Expired);
+        fixture_cleanup(&provider);
     }
 
     #[test]

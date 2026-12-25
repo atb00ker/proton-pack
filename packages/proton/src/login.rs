@@ -154,3 +154,19 @@ pub async fn refresh(api: &ProtonApi, session: &Session) -> Result<Session, Prot
         refresh_token: refreshed.refresh_token,
     })
 }
+
+/// Ends one Proton session.
+pub async fn revoke(api: &ProtonApi, session: &Session) -> Result<(), ProtonError> {
+    let _: serde_json::Value = api
+        .send(
+            Method::DELETE,
+            "/auth",
+            Some(Credentials {
+                uid: &session.uid,
+                access_token: Some(&session.access_token),
+            }),
+            None,
+        )
+        .await?;
+    Ok(())
+}
