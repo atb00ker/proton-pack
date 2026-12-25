@@ -146,7 +146,7 @@ jobs:
         run: |
           docker build -f apps/api/Dockerfile -t proton-pack-api:ci .
           secrets="$(mktemp -d)"
-          printf 'ci-admin-token' > "$secrets/admin-token"
+          printf 'ci-admin-token-for-container-smoke' > "$secrets/admin-token"
           chmod 0644 "$secrets/admin-token"
           docker run -d --name api --read-only -p 3000:3000 -e ENVIRONMENT=production \
             -e PROTONPACK_ADMIN_TOKEN_FILE=/run/secrets/admin-token \
@@ -156,7 +156,7 @@ jobs:
           curl -sf http://127.0.0.1:3000/health
           docker exec api /server health
           curl -sf -X POST http://127.0.0.1:3000/v1/clients \
-            -H 'Authorization: Bearer ci-admin-token' -H 'Content-Type: application/json' \
+            -H 'Authorization: Bearer ci-admin-token-for-container-smoke' -H 'Content-Type: application/json' \
             -d '{"name":"ci","publicKey":"hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="}' >/dev/null
           docker rm -f api
           docker volume rm proton-pack-ci

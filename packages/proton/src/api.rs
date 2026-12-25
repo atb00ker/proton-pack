@@ -1,6 +1,6 @@
 //! HTTP calls to Proton's API.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -32,9 +32,17 @@ pub struct ProtonApi {
 
 impl ProtonApi {
     pub fn new(config: ApiConfig) -> Result<Self, ProtonError> {
+        let https_only =
+            reqwest::Url::parse(&config.base_url).is_ok_and(|url| url.scheme() == "https");
+        let redirect = if https_only {
+            reqwest::redirect::Policy::default()
+        } else {
+            reqwest::redirect::Policy::none()
+        };
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .https_only(config.base_url.starts_with("https://"))
+            .https_only(https_only)
+            .redirect(redirect)
             .build()
             .map_err(ProtonError::Http)?;
         Ok(Self { http, config })
@@ -72,6 +80,16 @@ impl ProtonApi {
         if status == StatusCode::UNAUTHORIZED {
             return Err(ProtonError::Unauthorized);
         }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after_seconds = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|header| header.to_str().ok())
+                .and_then(|header| retry_after(header, SystemTime::now()));
+            return Err(ProtonError::RateLimited {
+                retry_after_seconds,
+            });
+        }
         let value: Value = response.json().await.map_err(ProtonError::Http)?;
         let code = value.get("Code").and_then(Value::as_i64).unwrap_or(0);
         if !status.is_success() || !matches!(code, 1000 | 1001) {
@@ -86,5 +104,27 @@ impl ProtonApi {
             });
         }
         serde_json::from_value(value).map_err(ProtonError::Json)
+    }
+}
+
+fn retry_after(value: &str, now: SystemTime) -> Option<u64> {
+    value.trim().parse::<u64>().ok().or_else(|| {
+        let time = httpdate::parse_http_date(value).ok()?;
+        let wait = time.duration_since(now).unwrap_or_default();
+        Some(wait.as_secs() + u64::from(wait.subsec_nanos() > 0))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn understands_seconds_and_dates_in_retry_after() {
+        let now = httpdate::parse_http_date("Wed, 21 Oct 2015 07:25:00 GMT").expect("date");
+        assert_eq!(retry_after("90", now), Some(90));
+        assert_eq!(retry_after("Wed, 21 Oct 2015 07:27:00 GMT", now), Some(120));
+        assert_eq!(retry_after("Wed, 21 Oct 2015 07:24:00 GMT", now), Some(0));
+        assert_eq!(retry_after("unknown", now), None);
     }
 }

@@ -75,7 +75,7 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
             tracing::error!(error = %error, "api.health.listener.failed");
         }
     });
-    let watcher = tunnel.map(|tunnel| tokio::spawn(tasks::watch(tunnel)));
+    let watcher = tunnel.map(|tunnel| tokio::spawn(tasks::watch(tunnel, config.session_file())));
     let result = serve_app(listener, app, Limits::default(), shutdown()).await;
 
     // The interface stays: containers that joined this network keep a tunnel that holds

@@ -13,7 +13,7 @@ Both endpoints are public (no token required).
 
 ## Adding a Documented Route
 
-1. Define request and response DTOs in `packages/contracts` with `ToSchema` (see [ADR-004](./adr/004-contracts-and-type-sharing.md)).
+1. Define request and response DTOs in `packages/contracts` with `ToSchema` (see [ADR-004](./adr/004-contracts.md)).
 2. Annotate the handler and register it with `routes!`:
 
    ```rust

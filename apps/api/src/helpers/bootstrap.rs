@@ -35,7 +35,7 @@ impl ApiContext {
         })?;
 
         let admin_token = match &config.admin_token_file {
-            Some(path) => read_secret(path, "api.admin-token.unreadable")?,
+            Some(path) => read_admin_token(path)?,
             None => return Err("api.config.env.invalid PROTONPACK_ADMIN_TOKEN_FILE".into()),
         };
         let relogin = match &config.relogin {
@@ -98,4 +98,32 @@ pub fn read_secret(path: &Path, key: &'static str) -> Result<String, BoxError> {
         return Err(key.into());
     }
     Ok(value)
+}
+
+fn read_admin_token(path: &Path) -> Result<String, BoxError> {
+    let token = read_secret(path, "api.admin-token.unreadable")?;
+    if token.chars().count() < 32 {
+        return Err(
+            "api.admin-token.too-short PROTONPACK_ADMIN_TOKEN_FILE requires at least 32 characters"
+                .into(),
+        );
+    }
+    Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn administrator_token_must_have_at_least_32_characters() {
+        let path = std::env::temp_dir().join(format!("proton-pack-token-{}", std::process::id()));
+        std::fs::write(&path, "x\n").expect("short token");
+        let error = read_admin_token(&path).expect_err("refused");
+        assert!(error.to_string().starts_with("api.admin-token.too-short"));
+        let token = "x".repeat(32);
+        std::fs::write(&path, format!("{token}\n")).expect("valid token");
+        assert_eq!(read_admin_token(&path).expect("accepted"), token);
+        std::fs::remove_file(path).expect("cleanup");
+    }
 }

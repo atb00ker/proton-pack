@@ -45,8 +45,8 @@ Signing in again replaces the stored session before asking Proton to end the pre
 Each router or device gets its own name and token. The client generates its WireGuard key pair and sends only the public key; the private key never leaves it.
 
 ```bash
-curl --fail -X POST http://192.168.1.2:3000/v1/clients \
-  -H "Authorization: Bearer $(sudo cat /etc/proton-pack/admin-token)" \
+{ printf 'Authorization: Bearer '; sudo cat /etc/proton-pack/admin-token; } |
+  curl --fail -X POST http://192.168.1.2:3000/v1/clients -H @- \
   -H 'Content-Type: application/json' \
   -d '{"name":"router","publicKey":"<wireguard public key>"}'
 ```
@@ -61,7 +61,11 @@ A state-volume backup can restore old client tokens, a Proton session, and the t
 
 ## Tunnel for Other Containers
 
-With `PROTONPACK_TUNNEL=true` the container connects to Proton itself. Containers that use `network_mode: "service:protonvpn"` share its network and go out through the tunnel; the host and every other container keep their own routes. The Compose example below runs the tunnel with the router API off.
+With `PROTONPACK_TUNNEL=true` the container connects to Proton itself. Containers that use `network_mode: "service:protonvpn"` share its network and go out through the tunnel. The host and other containers keep their own routes. The Compose example runs the tunnel with the router API off. On a rootful Docker host, create a private state directory owned by the tunnel's runtime user before starting it.
+
+```bash
+sudo install -d -m 0700 -o root -g root /var/lib/proton-pack-tunnel
+```
 
 ```yaml
 services:
@@ -69,6 +73,7 @@ services:
     image: proton-pack
     user: "0:0"
     read_only: true
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]
     sysctls:
       net.ipv4.conf.all.src_valid_mark: 1
@@ -81,7 +86,7 @@ services:
       PROTONPACK_ADMIN_TOKEN_FILE: /run/secrets/admin-token
     volumes:
       - /etc/proton-pack/admin-token:/run/secrets/admin-token:ro
-      - protonvpn-state:/var/lib/proton-pack
+      - /var/lib/proton-pack-tunnel:/var/lib/proton-pack
     ports:
       - "127.0.0.1:3000:3000"
 
@@ -92,16 +97,13 @@ services:
     depends_on:
       protonvpn:
         condition: service_healthy
-
-volumes:
-  protonvpn-state:
 ```
 
 The settings the tunnel needs, and why.
 
 | Setting | Why |
 | --- | --- |
-| `cap_add: [NET_ADMIN]` and `user: "0:0"` | Creating the WireGuard interface and its routes needs `NET_ADMIN`, which Docker grants only to root in the container. Without the tunnel, the image keeps running as UID `10001` |
+| `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]`, and `user: "0:0"` | The tunnel keeps only the capability needed to configure WireGuard, routes, and the firewall. The private state directory and its files must be owned by the runtime user. Broker-only deployments default to UID `10001` |
 | `net.ipv4.conf.all.src_valid_mark: 1` | Lets replies to the tunnel's own marked packets through; the container cannot set it itself |
 | `dns` | A public resolver, reached through the tunnel once it is up. Proton's resolver `10.2.0.1` answers only inside the tunnel, so the first sign-in and server list could not resolve Proton's API with it |
 | `condition: service_healthy` | The health check (`/server health`, built into the image) passes only while handshakes are fresh, so joined containers start once traffic flows through Proton |
@@ -114,10 +116,11 @@ Run `docker exec -it protonvpn /server login` once, as for the router API. The t
 Check or switch the tunnel with the administrator token.
 
 ```bash
-TOKEN="$(sudo cat /etc/proton-pack/admin-token)"
-curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:3000/v1/tunnel
-curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"country":"DE"}' http://127.0.0.1:3000/v1/tunnel
+{ printf 'Authorization: Bearer '; sudo cat /etc/proton-pack/admin-token; } |
+  curl -s -H @- http://127.0.0.1:3000/v1/tunnel
+{ printf 'Authorization: Bearer '; sudo cat /etc/proton-pack/admin-token; } |
+  curl -s -X PUT -H @- -H 'Content-Type: application/json' \
+    -d '{"country":"DE"}' http://127.0.0.1:3000/v1/tunnel
 ```
 
 `state` is `connecting`, `up` or `down`; `error` says why the last attempt failed. A country without servers is refused and the tunnel stays where it was. `{"country":null}` picks the best server anywhere. The choice lasts until the container restarts; `PROTONPACK_COUNTRY` sets the startup country.
