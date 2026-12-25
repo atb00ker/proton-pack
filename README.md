@@ -102,3 +102,5 @@ See [docs/env.md](./docs/env.md) for the full reference.
 ## License
 
 [MIT](./LICENSE). Dependencies keep their own licenses. The Proton protocol is implemented from its public description, not copied from Proton's GPL-3.0 clients. The SRP client is ported from Proton's MIT-licensed go-srp; see [THIRD-PARTY.md](./THIRD-PARTY.md).
+
+The Proton Pack logo™ is a trademark of this project and is not covered by the license. See [TRADEMARKS.md](TRADEMARKS.md) before using it anywhere else.
