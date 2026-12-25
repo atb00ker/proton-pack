@@ -4,21 +4,32 @@
 use std::process::ExitCode;
 
 use proton_pack_api::helpers::bootstrap::ApiContext;
+use proton_pack_api::helpers::clients::ClientListener;
 use proton_pack_api::helpers::probe::HealthListener;
 use proton_pack_api::helpers::serve::{Limits, serve as serve_app};
-use proton_pack_api::helpers::{login, probe, tasks};
+use proton_pack_api::helpers::{clients, login, probe, signing, tasks};
 use proton_pack_core::BoxError;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<ExitCode, BoxError> {
-    let mut args = std::env::args_os().skip(1);
-    match (args.next(), args.next()) {
-        (None, None) => Ok(run().await),
-        (Some(command), None) if command == "login" => Ok(login::run().await),
-        (Some(command), None) if command == "logout" => Ok(login::logout().await),
-        (Some(command), None) if command == "health" => Ok(probe::run().await),
-        _ => Err("usage: server [login | logout | health]".into()),
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => Ok(run().await),
+        [command] if command == "login" => Ok(login::run().await),
+        [command] if command == "logout" => Ok(login::logout().await),
+        [command] if command == "health" => Ok(probe::run().await),
+        [command] if command == "key" => {
+            signing::print_key()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [command, action, name, key] if command == "clients" && action == "add" => {
+            let name = name.to_str().ok_or("The client name must be UTF-8.")?;
+            let key = key.to_str().ok_or("The public key must be UTF-8.")?;
+            clients::add(name, key).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err("usage: server [login | logout | health | key | clients add <name> <key>]".into()),
     }
 }
 
@@ -55,6 +66,10 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
     } = context;
     let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
     let health = HealthListener::bind(&config.state_dir)?;
+    let clients = config
+        .server
+        .then(|| ClientListener::bind(&config.state_dir))
+        .transpose()?;
     tracing::info!(
         host = config.host,
         port = config.port,
@@ -75,12 +90,24 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
             tracing::error!(error = %error, "api.health.listener.failed");
         }
     });
+    let clients = clients.map(|listener| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = listener.serve(app).await {
+                tracing::error!(error = %error, "api.clients.listener.failed");
+            }
+        })
+    });
     let watcher = tunnel.map(|tunnel| tokio::spawn(tasks::watch(tunnel, config.session_file())));
     let result = serve_app(listener, app, Limits::default(), shutdown()).await;
 
     // The interface stays: containers that joined this network keep a tunnel that holds
     // their traffic instead of a route around it.
     maintenance.abort();
+    if let Some(clients) = clients {
+        clients.abort();
+        _ = clients.await;
+    }
     health.abort();
     if let Some(watcher) = watcher {
         watcher.abort();

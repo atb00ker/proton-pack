@@ -59,25 +59,12 @@ impl HealthListener {
         lock.try_lock().map_err(io::Error::other)?;
 
         let path = state_dir.join(SOCKET);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(&path)?,
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "health path is not a socket",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let listener = UnixListener::bind(&path)?;
-        let health = Self {
+        let listener = bind_private_socket(&path)?;
+        Ok(Self {
             listener,
             path,
             _lock: lock,
-        };
-        std::fs::set_permissions(&health.path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(health)
+        })
     }
 
     pub async fn serve(self, tunnel: Option<Arc<TunnelController>>) -> io::Result<()> {
@@ -94,6 +81,26 @@ impl Drop for HealthListener {
     fn drop(&mut self) {
         _ = std::fs::remove_file(&self.path);
     }
+}
+
+pub(crate) fn bind_private_socket(path: &Path) -> io::Result<UnixListener> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "local endpoint path is not a socket",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(path)?;
+    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(listener)
 }
 
 pub(crate) async fn ready(state_dir: &Path) -> io::Result<bool> {

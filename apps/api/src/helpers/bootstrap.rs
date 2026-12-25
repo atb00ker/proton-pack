@@ -12,6 +12,7 @@ use proton_pack_state::{FileClientStore, FileTunnelKeyStore};
 use proton_pack_wireguard::{CONTROL_MARK, KernelTunnel, authorize_proton_addresses};
 
 use crate::config::{AppConfig, Env};
+use crate::helpers::signing::PeerSigner;
 use crate::helpers::tunnel::TunnelController;
 use crate::{AppDependencies, create_app};
 
@@ -82,9 +83,14 @@ impl ApiContext {
             _ => None,
         };
 
+        let peer_signer = config
+            .server
+            .then(|| PeerSigner::load_or_create(&config.state_dir).map(Arc::new))
+            .transpose()?;
         let app = create_app(AppDependencies {
             config: config.clone(),
             vpn: vpn.clone(),
+            peer_signer,
             tunnel: tunnel.clone(),
             admin_token,
         });

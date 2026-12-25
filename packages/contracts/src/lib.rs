@@ -15,5 +15,5 @@ pub use crate::health::{HealthResponse, RootResponse};
 pub use crate::tunnel::{TunnelCountryRequest, TunnelResponse};
 pub use crate::vpn::{
     CountryResponse, PeerQuery, PeerResponse, RegisterClientRequest, RegisteredClient,
-    StatusResponse,
+    SignedPeerResponse, StatusResponse,
 };

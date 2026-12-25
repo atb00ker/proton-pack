@@ -7,9 +7,9 @@ use axum::middleware::from_fn_with_state;
 use axum::{Extension, Json};
 use proton_pack_contracts::{
     CountryResponse, DetailsResponse, ErrorResponse, ListResponse, PeerQuery, PeerResponse,
-    RegisterClientRequest, RegisteredClient, StatusResponse,
+    RegisterClientRequest, RegisteredClient, SignedPeerResponse, StatusResponse,
 };
-use proton_pack_core::Client;
+use proton_pack_core::{Client, DomainError};
 use proton_pack_middleware::{HttpError, JsonBody, PathParams, QueryParams};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -90,7 +90,7 @@ pub async fn remove(
     params(PeerQuery),
     security(("client" = [])),
     responses(
-        (status = OK, description = "A peer for the country, or the best server", body = DetailsResponse<PeerResponse>),
+        (status = OK, description = "A peer signed by the broker for the supplied challenge", body = SignedPeerResponse),
         (status = BAD_REQUEST, description = "Malformed query string", body = ErrorResponse),
         (status = UNAUTHORIZED, description = "Missing or unknown client token", body = ErrorResponse),
         (status = UNPROCESSABLE_ENTITY, description = "`UNKNOWN_COUNTRY`, `NO_SERVER_AVAILABLE`, `NOT_LOGGED_IN`, `SESSION_EXPIRED`, `PROTON_REFUSED` or `PROTON_UNREACHABLE`", body = ErrorResponse)
@@ -100,23 +100,45 @@ pub async fn peer(
     State(state): State<AppState>,
     Extension(client): Extension<Client>,
     QueryParams(query): QueryParams<PeerQuery>,
-) -> Result<Json<DetailsResponse<PeerResponse>>, HttpError> {
+) -> Result<Json<SignedPeerResponse>, HttpError> {
+    if query.nonce.len() != 32
+        || !query
+            .nonce
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(DomainError::validation(
+            "The nonce must contain exactly 32 lowercase hexadecimal characters.",
+        )
+        .with_field("nonce")
+        .into());
+    }
+    let signer = state.peer_signer.as_ref().ok_or_else(|| {
+        DomainError::internal(
+            "api.peer-signing.missing",
+            "The router API needs a signing key.",
+        )
+    })?;
+    let country = query
+        .country
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("any"))
+        .map(str::to_ascii_uppercase);
     let peer = state
         .vpn
-        .peer(
-            &client,
-            query.country.as_deref(),
-            query.avoid.as_deref(),
-            now(),
-        )
+        .peer(&client, country.as_deref(), query.avoid.as_deref(), now())
         .await?;
     tracing::info!(
         client = client.name,
         server = peer.server_name,
         "api.peer.issued"
     );
-    Ok(Json(DetailsResponse {
-        data: PeerResponse {
+    Ok(Json(signer.sign(
+        &query.nonce,
+        &client.name,
+        country.as_deref(),
+        PeerResponse {
             server_name: peer.server_name,
             country: peer.country,
             endpoint: peer.endpoint,
@@ -124,7 +146,7 @@ pub async fn peer(
             address: peer.address,
             dns: peer.dns,
         },
-    }))
+    )?))
 }
 
 #[utoipa::path(
@@ -188,12 +210,23 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use ed25519_dalek::{Signature, VerifyingKey};
     use proton_pack_core::SessionState;
     use proton_pack_proton::{ApiConfig, ProtonApi, ProtonProvider};
     use serde_json::json;
 
     use crate::helpers::auth::CHALLENGE;
-    use crate::helpers::testing::{ADMIN_TOKEN, KEY, app, app_with, call, send, tunnel_app_with};
+    use crate::helpers::testing::{
+        ADMIN_TOKEN, KEY, app, app_with, call, send, signed_app, tunnel_app_with,
+    };
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn peer_uri(query: &str) -> String {
+        format!("/v1/peer?nonce={NONCE}{query}")
+    }
 
     #[tokio::test]
     async fn refuses_a_key_the_proton_certificate_adapter_cannot_convert() {
@@ -232,6 +265,7 @@ mod tests {
         let response = call(app, "POST", "/v1/clients", Some(ADMIN_TOKEN), Some(body)).await;
         assert_eq!(response.status, StatusCode::CREATED);
         assert_eq!(response.body["data"]["name"], "router");
+        assert_eq!(response.body["data"].as_object().expect("data").len(), 2);
         response.body["data"]["token"]
             .as_str()
             .expect("token")
@@ -243,7 +277,7 @@ mod tests {
         let app = app();
         let token = register(app.clone()).await;
 
-        let response = call(app.clone(), "GET", "/v1/peer", Some(&token), None).await;
+        let response = call(app.clone(), "GET", &peer_uri(""), Some(&token), None).await;
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.body["data"]["serverName"], "CH#1");
         assert_eq!(response.body["data"]["endpoint"], "192.0.2.1:51820");
@@ -252,7 +286,7 @@ mod tests {
         let rotated = call(
             app.clone(),
             "GET",
-            "/v1/peer?avoid=CH%231",
+            &peer_uri("&avoid=CH%231"),
             Some(&token),
             None,
         )
@@ -262,7 +296,7 @@ mod tests {
         let unknown = call(
             app.clone(),
             "GET",
-            "/v1/peer?country=XX",
+            &peer_uri("&country=XX"),
             Some(&token),
             None,
         )
@@ -277,6 +311,68 @@ mod tests {
         let status = call(app, "GET", "/v1/status", Some(&token), None).await;
         assert_eq!(status.body["data"]["session"], "active");
         assert_eq!(status.body["data"]["certificateExpiresAt"], 31_536_000);
+    }
+
+    #[tokio::test]
+    async fn signs_the_nonce_client_requested_country_and_peer() {
+        let (app, signer) = signed_app(SessionState::Active);
+        let token = register(app.clone()).await;
+        let public = STANDARD.decode(signer.public_key()).expect("public key");
+        assert_eq!(public.len(), 42);
+        assert_eq!(&public[..2], b"Ed");
+        let verifying_key =
+            VerifyingKey::from_bytes(public[10..].try_into().expect("public bytes")).expect("key");
+
+        for (query, expected_country) in [
+            ("", json!(null)),
+            ("&country=", json!(null)),
+            ("&country=any", json!(null)),
+            ("&country=de", json!("DE")),
+        ] {
+            let response = call(app.clone(), "GET", &peer_uri(query), Some(&token), None).await;
+            assert_eq!(response.status, StatusCode::OK, "{query}");
+            let body = response.body;
+            let payload = body["signedPayload"].as_str().expect("signed payload");
+            let signature = STANDARD
+                .decode(body["signature"].as_str().expect("signature"))
+                .expect("signature bytes");
+            assert_eq!(signature.len(), 74);
+            assert_eq!(&signature[..10], &public[..10]);
+            let signature = Signature::from_bytes(signature[10..].try_into().expect("signature"));
+            verifying_key
+                .verify_strict(payload.as_bytes(), &signature)
+                .expect("signature verifies");
+            let decoded: serde_json::Value = serde_json::from_str(payload).expect("signed JSON");
+            assert_eq!(
+                decoded,
+                json!({
+                    "nonce": NONCE,
+                    "client": "router",
+                    "requestedCountry": expected_country,
+                    "data": body["data"],
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_invalid_challenges() {
+        let app = app();
+        let token = register(app.clone()).await;
+        let absent = call(app.clone(), "GET", "/v1/peer", Some(&token), None).await;
+        assert_eq!(absent.status, StatusCode::BAD_REQUEST);
+        assert_eq!(absent.body["code"], "VALIDATION_ERROR");
+        for nonce in [
+            "",
+            "012345",
+            "0123456789Abcdef0123456789abcdef",
+            "fffffffffffffffffffffffffffffffz",
+        ] {
+            let uri = format!("/v1/peer?nonce={nonce}");
+            let response = call(app.clone(), "GET", &uri, Some(&token), None).await;
+            assert_eq!(response.status, StatusCode::BAD_REQUEST, "{nonce}");
+            assert_eq!(response.body["field"], "nonce");
+        }
     }
 
     #[tokio::test]
@@ -312,8 +408,6 @@ mod tests {
     async fn accepts_the_token_as_a_basic_password_after_a_challenge() {
         use axum::body::Body;
         use axum::http::Request;
-        use base64::Engine;
-        use base64::engine::general_purpose::STANDARD;
 
         let app = app();
         let token = register(app.clone()).await;
@@ -322,7 +416,7 @@ mod tests {
         assert_eq!(response.headers["www-authenticate"], CHALLENGE);
 
         let request = Request::builder()
-            .uri("/v1/peer?country=DE")
+            .uri(peer_uri("&country=DE"))
             .header(
                 "authorization",
                 format!("Basic {}", STANDARD.encode(format!("router:{token}"))),
@@ -365,7 +459,7 @@ mod tests {
     async fn explains_an_expired_session() {
         let app = app_with(SessionState::Expired);
         let token = register(app.clone()).await;
-        let response = call(app, "GET", "/v1/peer?country=CH", Some(&token), None).await;
+        let response = call(app, "GET", &peer_uri("&country=CH"), Some(&token), None).await;
         assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(response.body["code"], "SESSION_EXPIRED");
         assert!(!response.body.to_string().contains(&token));

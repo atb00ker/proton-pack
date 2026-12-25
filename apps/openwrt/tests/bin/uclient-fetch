@@ -10,6 +10,11 @@ while [ $# -gt 1 ]; do
 	shift
 done
 path="/${1#*://*/}"
+nonce=""
+case "$path" in
+	/v1/peer\?nonce=*) nonce=${path#*nonce=}; path=/v1/peer ;;
+	/v1/peer\?*\&nonce=*) nonce=${path##*&nonce=}; path=${path%&nonce=*} ;;
+esac
 echo "$path" >>"$FAKE/requests"
 if [ -e "$FAKE/down" ]; then
 	error "Connection error: Connection refused"
@@ -26,4 +31,22 @@ if [ "$status" != 200 ]; then
 	error "HTTP error ${status:-404}"
 	exit 8
 fi
-tail -n +2 "$answer"
+if [ -z "$nonce" ] || [ -f "$FAKE/unsigned-peer" ]; then
+	tail -n +2 "$answer"
+	exit
+fi
+
+client=router
+country=""
+case "$path" in
+	*country=*) country=${path#*country=}; country=${country%%&*} ;;
+esac
+[ ! -f "$FAKE/wrong-nonce" ] || nonce=stale
+[ ! -f "$FAKE/wrong-country" ] || country=GB
+[ ! -f "$FAKE/wrong-client" ] || client=another-router
+payload=$(tail -n +2 "$answer" | jq -c --arg nonce "$nonce" --arg client "$client" --arg country "$country" \
+	'{nonce:$nonce, client:$client, requestedCountry:($country | if . == "" then null else . end), data:.data}')
+signature=$(printf '%s' "$payload" | sha256sum | cut -d ' ' -f 1)
+[ ! -f "$FAKE/wrong-signature" ] || signature=wrong
+jq -n --arg payload "$payload" --arg signature "$signature" \
+	'{signedPayload:$payload, signature:$signature}'

@@ -19,11 +19,13 @@ use proton_pack_middleware::{
 };
 
 pub use crate::config::{AppConfig, AppState};
+use crate::helpers::signing::PeerSigner;
 use crate::helpers::tunnel::TunnelController;
 
 pub struct AppDependencies {
     pub config: AppConfig,
     pub vpn: Arc<VpnService>,
+    pub peer_signer: Option<Arc<PeerSigner>>,
     pub tunnel: Option<Arc<TunnelController>>,
     pub admin_token: String,
 }
@@ -32,12 +34,14 @@ pub fn create_app(dependencies: AppDependencies) -> Router {
     let AppDependencies {
         config,
         vpn,
+        peer_signer,
         tunnel,
         admin_token,
     } = dependencies;
     let state = AppState {
         config: Arc::new(config),
         vpn,
+        peer_signer,
         tunnel,
         admin_token_hash: hash_token(&admin_token).into(),
     };

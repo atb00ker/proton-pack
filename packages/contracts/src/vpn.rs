@@ -26,7 +26,10 @@ pub struct RegisteredClient {
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
 pub struct PeerQuery {
-    /// ISO 3166-1 alpha-2 country code; the best server anywhere when left out.
+    /// A fresh challenge of exactly 32 lowercase hexadecimal characters.
+    #[param(min_length = 32, max_length = 32, pattern = "^[0-9a-f]{32}$")]
+    pub nonce: String,
+    /// ISO 3166-1 alpha-2 country code; omit it or use `any` for the best server anywhere.
     pub country: Option<String>,
     /// Server name to move away from, for rotation (for example `CH#12`).
     pub avoid: Option<String>,
@@ -44,6 +47,17 @@ pub struct PeerResponse {
     /// The client's tunnel address (`10.2.0.2/32`).
     pub address: String,
     pub dns: String,
+}
+
+/// `GET /v1/peer`: use the peer from the verified signed payload.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedPeerResponse {
+    pub data: PeerResponse,
+    /// Exact signed UTF-8 JSON text with nonce, client, requestedCountry and data.
+    pub signed_payload: String,
+    /// Standard base64 of the usign signature with the Ed25519 algorithm and broker key ID.
+    pub signature: String,
 }
 
 /// `GET /v1/countries` item.

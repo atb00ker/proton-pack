@@ -26,6 +26,8 @@ reset() {
 proton-pack.main.enabled=1
 proton-pack.main.broker=http://192.0.2.10:3000
 proton-pack.main.token=router-token
+proton-pack.main.client=router
+proton-pack.main.broker_key=dGVzdC1rZXk=
 proton-pack.main.interface=proton
 CONFIG
 	cat >"$PROTONPACK_UCI_CONFIG_DIR/network" <<'CONFIG'
@@ -86,6 +88,16 @@ expect_eq "$(get network.protonpack_server.public_key)" key-NL#3 "server key"
 expect_eq "$(get network.protonpack_server)" wireguard_proton "peer section"
 expect_eq "$(get proton-pack.main.server)" 'NL#3' "remembered server"
 grep -q "ifup proton" "$FAKE/log" || fail "interface not brought up"
+
+# Even a syntactically valid peer must carry the right signed request context.
+for problem in unsigned-peer wrong-nonce wrong-country wrong-client wrong-signature; do
+	touch "$FAKE/$problem"
+	answer '/v1/peer?avoid=NL%233' 200 "$(peer 'GB#7' GB 198.51.100.7)"
+	run connect
+	expect_eq "$code" 4 "rejected $problem"
+	expect_eq "$(get network.protonpack_server.endpoint_host)" 198.51.100.3 "previous peer after $problem"
+	rm "$FAKE/$problem"
+done
 
 # A fresh handshake leaves the server alone.
 echo 1100 >"$FAKE/now"

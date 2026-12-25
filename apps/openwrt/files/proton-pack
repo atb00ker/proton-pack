@@ -122,15 +122,62 @@ edit_config() (
 	fi
 )
 
+verified_peer() (
+	answer=$1
+	nonce=$2
+	client=$3
+	country=$4
+	key=$5
+	workspace=$(mktemp -d) || return 1
+	trap 'rm -rf -- "$workspace"' EXIT
+
+	payload=$(field "$answer" '@.signedPayload')
+	signature=$(field "$answer" '@.signature')
+	[ -n "$payload" ] && [ -n "$signature" ] || return 1
+	printf '%s' "$payload" >"$workspace/peer" || return 1
+	printf 'untrusted comment: proton-pack broker key\n%s\n' "$key" >"$workspace/broker.pub" || return 1
+	printf 'untrusted comment: proton-pack peer signature\n%s\n' "$signature" >"$workspace/peer.sig" || return 1
+	usign -V -p "$workspace/broker.pub" -x "$workspace/peer.sig" -m "$workspace/peer" >/dev/null 2>&1 || return 1
+
+	signed=$(cat "$workspace/peer") || return 1
+	requested=$(field "$signed" '@.requestedCountry')
+	[ "$requested" != null ] || requested=""
+	[ "$(field "$signed" '@.nonce')" = "$nonce" ] &&
+		[ "$(field "$signed" '@.client')" = "$client" ] &&
+		[ "$requested" = "$country" ] || return 1
+	printf '%s\n' "$signed"
+)
+
 # connect <country or empty> <server to avoid or empty>
 connect() {
 	refresh_broker || return 1
+	client=$(setting client)
+	broker_key=$(setting broker_key)
+	if [ -z "$client" ] || [ -z "$broker_key" ]; then
+		say "Set proton-pack.main.client and proton-pack.main.broker_key using the trusted broker's setup commands."
+		return 1
+	fi
+	country=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+	case "$country" in
+		ANY) country="" ;;
+		'' | [A-Z][A-Z]) ;;
+		*) say "Enter a two-letter Proton country code or any."; return 3 ;;
+	esac
 	query=""
-	[ -n "$1" ] && query="country=$1"
+	[ -n "$country" ] && query="country=$country"
 	[ -n "$2" ] && query="${query:+$query&}avoid=$(encode "$2")"
-	body=$(fetch "/v1/peer${query:+?$query}") || {
-		explain $? "$1"
+	nonce=$(sed 's/-//g' /proc/sys/kernel/random/uuid)
+	if [ "${#nonce}" -ne 32 ]; then
+		say "Could not generate a challenge for the broker."
+		return 1
+	fi
+	body=$(fetch "/v1/peer?${query:+$query&}nonce=$nonce") || {
+		explain $? "$country"
 		return
+	}
+	body=$(verified_peer "$body" "$nonce" "$client" "$country" "$broker_key") || {
+		say "The broker's peer response could not be verified; the current server stays."
+		return 4
 	}
 	server=$(field "$body" '@.data.serverName')
 	endpoint=$(field "$body" '@.data.endpoint')
