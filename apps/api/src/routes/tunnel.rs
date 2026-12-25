@@ -3,7 +3,7 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::middleware::from_fn_with_state;
 use proton_pack_contracts::{DetailsResponse, ErrorResponse, TunnelCountryRequest, TunnelResponse};
 use proton_pack_core::{DomainError, TunnelStatus};
 use proton_pack_middleware::{HttpError, JsonBody};
@@ -11,12 +11,14 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::config::AppState;
-use crate::helpers::auth::admin;
+use crate::helpers::auth::require_admin;
 use crate::helpers::tasks::now;
 use crate::helpers::tunnel::TunnelController;
 
-pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(show, switch))
+pub fn router(state: &AppState) -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(show, switch))
+        .route_layer(from_fn_with_state(state.clone(), require_admin))
 }
 
 #[utoipa::path(
@@ -31,9 +33,7 @@ pub fn router() -> OpenApiRouter<AppState> {
 )]
 pub async fn show(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<DetailsResponse<TunnelResponse>>, HttpError> {
-    admin(&state, &headers)?;
     Ok(Json(DetailsResponse {
         data: response(tunnel(&state)?.status(now())),
     }))
@@ -48,15 +48,14 @@ pub async fn show(
     responses(
         (status = OK, description = "Switched; the new server is set", body = DetailsResponse<TunnelResponse>),
         (status = UNAUTHORIZED, description = "Missing or wrong administrator token", body = ErrorResponse),
+        (status = PAYLOAD_TOO_LARGE, description = "Request body exceeds 4 KiB", body = ErrorResponse),
         (status = UNPROCESSABLE_ENTITY, description = "`UNKNOWN_COUNTRY`, `NO_SERVER_AVAILABLE`, `NOT_LOGGED_IN`, `SESSION_EXPIRED`, `PROTON_REFUSED` or `PROTON_UNREACHABLE`; the previous country stays", body = ErrorResponse)
     )
 )]
 pub async fn switch(
     State(state): State<AppState>,
-    headers: HeaderMap,
     JsonBody(request): JsonBody<TunnelCountryRequest>,
 ) -> Result<Json<DetailsResponse<TunnelResponse>>, HttpError> {
-    admin(&state, &headers)?;
     let status = tunnel(&state)?
         .set_country(request.country.as_deref())
         .await?;

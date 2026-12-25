@@ -2,7 +2,9 @@
 //! A token comes as `Bearer <token>`, or as the password of HTTP Basic authentication for
 //! clients such as OpenWrt's `uclient-fetch` that cannot set headers (the user name is ignored).
 
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -52,15 +54,13 @@ impl From<Unauthorized> for HttpError {
     }
 }
 
-/// The client that owns the request's bearer token.
-pub fn client(state: &AppState, headers: &HeaderMap) -> Result<Client, Unauthorized> {
+fn client(state: &AppState, headers: &HeaderMap) -> Result<Client, Unauthorized> {
     bearer(headers)
         .and_then(|token| state.vpn.authenticate(&token))
         .ok_or(Unauthorized)
 }
 
-/// Succeeds when the request carries the administrator token.
-pub fn admin(state: &AppState, headers: &HeaderMap) -> Result<(), Unauthorized> {
+fn admin(state: &AppState, headers: &HeaderMap) -> Result<(), Unauthorized> {
     let token = bearer(headers).ok_or(Unauthorized)?;
     let given = hash_token(&token);
     let expected = state.admin_token_hash.as_bytes();
@@ -71,6 +71,25 @@ pub fn admin(state: &AppState, headers: &HeaderMap) -> Result<(), Unauthorized> 
             .fold(0u8, |diff, (a, b)| diff | (a ^ b))
             == 0;
     if same { Ok(()) } else { Err(Unauthorized) }
+}
+
+pub async fn require_admin(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, HttpError> {
+    admin(&state, request.headers())?;
+    Ok(next.run(request).await)
+}
+
+pub async fn require_client(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, HttpError> {
+    let client = client(&state, request.headers())?;
+    request.extensions_mut().insert(client);
+    Ok(next.run(request).await)
 }
 
 /// A new random client token: 32 bytes, base64url.

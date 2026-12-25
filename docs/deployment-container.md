@@ -119,7 +119,7 @@ Probe the server from the host, or run the built-in check in the container. The 
 | Probe | Path |
 | --- | --- |
 | Liveness | `GET /health` |
-| Readiness (tunnel up, or tunnel off) | `GET /health/ready`, or `docker exec protonvpn /server health` (the image's `HEALTHCHECK`) |
+| Readiness (tunnel up, or tunnel off) | `GET /health/ready`, or `docker exec protonvpn /server health` (the image's `HEALTHCHECK`, via a private socket in `STATE_DIR`) |
 | Proton session and server list | `GET /v1/status` with a client token |
 | Tunnel state and traffic | `GET /v1/tunnel` with the administrator token |
 

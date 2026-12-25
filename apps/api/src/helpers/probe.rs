@@ -1,20 +1,25 @@
-//! `server health`: the container's health check, for images without a shell or HTTP client.
-//! Asks the running server's `/health/ready` on the loopback address and succeeds on `200`.
+//! Local health check with its own listener and capacity, independent of the public API.
 
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::config::Env;
+use crate::helpers::tunnel::{TunnelController, tunnel_ready};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const SOCKET: &str = "health.sock";
 
 pub async fn run() -> ExitCode {
-    let port = std::env::var("PORT")
-        .ok()
-        .and_then(|port| port.parse::<u16>().ok())
-        .unwrap_or(3000);
+    let env = Env::load();
+    let state_dir = env.get("STATE_DIR").unwrap_or("/var/lib/proton-pack");
     let tunnel = match std::env::var("PROTONPACK_TUNNEL").as_deref().map(str::trim) {
         Ok("true") => "on",
         Ok("false") | Err(&std::env::VarError::NotPresent) => "off",
@@ -27,35 +32,71 @@ pub async fn run() -> ExitCode {
         }
     };
     _ = writeln!(std::io::stdout().lock(), "Tunnel configured: {tunnel}");
-    match tokio::time::timeout(TIMEOUT, ready(port)).await {
+    match tokio::time::timeout(TIMEOUT, ready(Path::new(state_dir))).await {
         Ok(Ok(true)) => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     }
 }
 
-async fn ready(port: u16) -> std::io::Result<bool> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
-    stream
-        .write_all(b"GET /health/ready HTTP/1.0\r\nHost: localhost\r\n\r\n")
-        .await?;
-    let mut head = [0u8; 12];
-    stream.read_exact(&mut head).await?;
-    Ok(status_ok(&head))
+pub struct HealthListener {
+    listener: UnixListener,
+    path: PathBuf,
+    _lock: File,
 }
 
-fn status_ok(head: &[u8]) -> bool {
-    head.starts_with(b"HTTP/1.") && head.get(8..12) == Some(b" 200")
-}
+impl HealthListener {
+    pub fn bind(state_dir: &Path) -> io::Result<Self> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(state_dir)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(state_dir.join(".health.lock"))?;
+        lock.try_lock().map_err(io::Error::other)?;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_the_status_line() {
-        assert!(status_ok(b"HTTP/1.1 200"));
-        assert!(status_ok(b"HTTP/1.0 200"));
-        assert!(!status_ok(b"HTTP/1.1 503"));
-        assert!(!status_ok(b"SSH-2.0-Open"));
+        let path = state_dir.join(SOCKET);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(&path)?,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "health path is not a socket",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let listener = UnixListener::bind(&path)?;
+        let health = Self {
+            listener,
+            path,
+            _lock: lock,
+        };
+        std::fs::set_permissions(&health.path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(health)
     }
+
+    pub async fn serve(self, tunnel: Option<Arc<TunnelController>>) -> io::Result<()> {
+        loop {
+            let (mut stream, _) = self.listener.accept().await?;
+            let ready = u8::from(tunnel_ready(tunnel.as_deref()));
+            // Write immediately. Even a client that sends nothing cannot hold this listener open.
+            _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&[ready])).await;
+        }
+    }
+}
+
+impl Drop for HealthListener {
+    fn drop(&mut self) {
+        _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) async fn ready(state_dir: &Path) -> io::Result<bool> {
+    let mut stream = UnixStream::connect(state_dir.join(SOCKET)).await?;
+    Ok(stream.read_u8().await? == 1)
 }
