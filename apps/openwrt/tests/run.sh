@@ -29,6 +29,7 @@ proton-pack.main.token=router-token
 proton-pack.main.interface=proton
 CONFIG
 	cat >"$PROTONPACK_UCI_CONFIG_DIR/network" <<'CONFIG'
+network.proton=interface
 network.proton.private_key=private
 network.lan=interface
 network.guest=interface
@@ -195,12 +196,83 @@ fi
 reset
 answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
 run check
+run apply
 echo 1005 >"$FAKE/handshake"
 run status
 expect_eq "$code" 0 "status exit while up"
 case "$output" in *"state: up"*"server: CH#1"*) ;; *) fail "status output: $output" ;; esac
+grep -q 'route get 1.1.1.1 from 192.168.11.3 iif br-lan' "$FAKE/log" ||
+	fail "status did not use a non-router source host in its IPv4 lookup"
+grep -q 'route get 208.67.222.222 from 192.168.11.3 iif br-lan' "$FAKE/log" ||
+	fail "missing second IPv4 lookup"
+grep -q 'route get 3000::1 iif br-lan from fd90::1' "$FAKE/log" || fail "missing source-specific IPv6 lookup"
 run key
 expect_eq "$output" "public-of-private" "public key"
+
+touch "$FAKE/flowtable"
+run status
+expect_eq "$code" 6 "active firewall flow offloading"
+case "$output" in *"flow offloading prevents verifying"*) ;; *) fail "offload status reason: $output" ;; esac
+rm "$FAKE/flowtable"
+echo eth-wan >"$FAKE/status-egress"
+run status
+expect_eq "$code" 6 "fresh handshake with WAN egress"
+case "$output" in *"state: not routed"*"uses eth-wan"*) ;; *) fail "WAN status reason: $output" ;; esac
+rm "$FAKE/status-egress"
+touch "$FAKE/ipv6-egress"
+run status
+expect_eq "$code" 6 "fresh handshake with an effective IPv6 route"
+case "$output" in *"IPv6 traffic"*"eth-wan"*) ;; *) fail "IPv6 status reason: $output" ;; esac
+rm "$FAKE/ipv6-egress"
+touch "$FAKE/ipv6-missing"
+run status
+expect_eq "$code" 6 "fresh handshake with missing IPv6 rule"
+rm "$FAKE/ipv6-missing"
+touch "$FAKE/ipv4-unreachable"
+run status
+expect_eq "$code" 6 "fresh handshake with no effective IPv4 route"
+echo 1500 >"$FAKE/now"
+run status
+expect_eq "$code" 1 "stale handshake with the kill switch active"
+case "$output" in *"state: down"*) ;; *) fail "down status: $output" ;; esac
+rm "$FAKE/ipv4-unreachable"
+
+echo 'proton-pack.main.enabled=0' >>"$FAKE/uci"
+run status
+expect_eq "$code" 6 "disabled status with a recorded handshake"
+case "$output" in *"Routing is disabled"*) ;; *) fail "disabled status reason: $output" ;; esac
+echo 'proton-pack.main.enabled=1' >>"$FAKE/uci"
+echo 'proton-pack.main.source=unknown' >>"$FAKE/uci"
+run status
+expect_eq "$code" 6 "unknown source with a recorded handshake"
+case "$output" in *"Available networks: proton lan guest"*) ;; *) fail "unknown source status: $output" ;; esac
+echo 'proton-pack.main.source=lan' >>"$FAKE/uci"
+rm "$FAKE/guard"
+run status
+expect_eq "$code" 6 "missing forward guard"
+case "$output" in *"forward guard is missing"*) ;; *) fail "missing guard reason: $output" ;; esac
+
+# Failed apply keeps the previous guard through subsequent hotplug refreshes.
+reset
+run apply
+echo 'proton-pack.main.source=guest' >>"$FAKE/uci"
+touch "$FAKE/fail-reload"
+run apply
+expect_eq "$code" 1 "failed reload during source transition"
+case "$output" in *"existing Proton Pack forward guard remains"*) ;; *) fail "reload failure reason: $output" ;; esac
+run refresh-routing
+grep -q 'iifname "br-lan"' "$FAKE/guard" || fail "failed apply lost the previous source guard"
+rm "$FAKE/fail-reload"
+run apply
+expect_eq "$code" 0 "successful source transition"
+grep -q 'iifname "br-guest"' "$FAKE/guard" || fail "missing replacement source guard"
+if grep -q 'iifname "br-lan"' "$FAKE/guard"; then fail "stale guard after successful apply"; fi
+reset
+echo 'proton-pack.main.source=unknown' >>"$FAKE/uci"
+run apply
+case "$output" in *"No Proton Pack forward guard is installed"*"can use the WAN"*) ;;
+	*) fail "unguarded apply failure reason: $output" ;;
+esac
 
 # Only the chosen network is routed into the tunnel's table, through its own firewall zone.
 reset

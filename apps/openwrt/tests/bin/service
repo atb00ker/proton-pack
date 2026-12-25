@@ -1,2 +1,3 @@
 #!/bin/sh
 echo "service $*" >>"$FAKE/log"
+[ ! -f "$FAKE/fail-reload" ]

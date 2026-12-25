@@ -3,6 +3,35 @@ case "$*" in
 	'-j -4 route show table all default' | '-j -6 route show table all default')
 		printf '[{"nexthops":[{"dev":"remote"}]}]\n'
 		;;
+	'-j -4 addr show dev '*)
+		printf '[{"addr_info":[{"local":"192.168.11.1","prefixlen":24},{"local":"192.168.11.2","prefixlen":24}]}]\n'
+		;;
+	'-j -6 addr show dev '*)
+		printf '[{"addr_info":[{"local":"fd90::1","prefixlen":64}]}]\n'
+		;;
+	'-j -4 route get '*)
+		echo "ip $*" >>"$FAKE/log"
+		[ ! -f "$FAKE/ipv4-unreachable" ] || exit 2
+		device=$(cat "$FAKE/status-egress" 2>/dev/null || echo proton)
+		printf '[{"dev":"%s","table":"1000"}]\n' "$device"
+		;;
+	'-j -6 route get '*)
+		echo "ip $*" >>"$FAKE/log"
+		if [ -f "$FAKE/ipv6-egress" ]; then
+			printf '[{"dev":"eth-wan"}]\n'
+		else
+			echo 'RTNETLINK answers: Network unreachable' >&2
+			exit 2
+		fi
+		;;
+	'-j -6 rule show')
+		if [ -f "$FAKE/ipv6-missing" ]; then
+			printf '[]\n'
+		else
+			device=$(sed -n 's/.*iifname "\([^"]*\)".*/\1/p' "$FAKE/guard" | tail -n 1)
+			printf '[{"priority":5301,"src":"all","iif":"%s","action":"unreachable"}]\n' "$device"
+		fi
+		;;
 	'-j -4 route show table main dev br-lan')
 		printf '[{"dst":"203.0.113.0/24","protocol":"kernel"},{"dst":"198.51.100.0/24","protocol":"static","gateway":"203.0.113.2","metric":10},{"dst":"default","protocol":"static"}]\n'
 		;;

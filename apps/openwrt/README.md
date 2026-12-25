@@ -69,7 +69,8 @@ proton-pack status
 
 - The watcher checks every minute. Without a handshake for three minutes (30 seconds for a new server) it asks the broker for another server in the same country, avoiding the current one.
 - When the broker cannot be reached, the current server stays configured, so the tunnel keeps working while the container is down or restarting. After a reboot the configured server is kept while it answers.
-- Failures are told apart in `logread -e proton-pack` and in the exit code: 2 the token was refused, 3 no servers in that country, 4 the broker cannot hand out a server (check its `/v1/status`), 5 the broker is unreachable. `proton-pack status` exits 0 only while handshakes are fresh.
+- Exit codes identify a refused token (2), a country without servers (3), a broker that cannot hand out a server (4), and an unreachable broker (5). Logs are available through `logread -e proton-pack`.
+- `proton-pack status` reports `up` and exits 0 when a fresh handshake, the source forward guard, IPv4 routes through the tunnel, and the IPv6 block all agree. It reports `not routed` with a reason and exits 6 when the source protection cannot be verified.
 - The token is sent as the HTTP Basic password, because `uclient-fetch` cannot set headers, and is never printed or logged. It appears briefly in the process list while a request runs; on a router only root can run commands. The private key and the token live in `/etc/config/network` and `/etc/config/proton-pack`, both mode `0600`.
 
 ## One Network Through the Tunnel
