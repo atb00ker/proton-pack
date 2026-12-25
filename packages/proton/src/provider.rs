@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use proton_pack_core::{
-    Catalog, DomainError, DomainResult, Endpoint, Server, SessionState, VpnProvider,
+    Catalog, DomainError, DomainResult, Endpoint, Server, SessionState, VpnProvider, hash_token,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -285,6 +285,10 @@ impl VpnProvider for ProtonProvider {
             _ = self.reload(&mut guard);
         }
         *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn certificate_session(&self) -> DomainResult<Option<String>> {
+        Ok(Session::load(&self.path)?.map(|session| hash_token(&session.uid)))
     }
 
     fn validate_public_key(&self, public_key: &str) -> DomainResult<()> {

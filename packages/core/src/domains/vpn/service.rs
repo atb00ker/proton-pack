@@ -12,6 +12,7 @@ pub const CERTIFICATE_RENEWAL_SECONDS: i64 = 30 * 24 * 60 * 60;
 struct Snapshot {
     catalog: Catalog,
     refreshed_at: i64,
+    session: Option<String>,
 }
 
 pub struct VpnService {
@@ -78,7 +79,9 @@ impl VpnService {
     /// Fetches the server list from Proton and keeps it for peers and countries.
     pub async fn refresh(&self, now: i64) -> DomainResult<usize> {
         self.require_session()?;
+        let session = self.certificate_session()?;
         let catalog = self.provider.catalog().await?;
+        self.verify_session(&session)?;
         let count = catalog.servers.len();
         *self
             .snapshot
@@ -86,6 +89,7 @@ impl VpnService {
             .unwrap_or_else(PoisonError::into_inner) = Some(Snapshot {
             catalog,
             refreshed_at: now,
+            session,
         });
         Ok(count)
     }
@@ -100,8 +104,12 @@ impl VpnService {
         now: i64,
     ) -> DomainResult<Peer> {
         let current = self.registered_client(client)?;
-        if certificate_valid(current.certificate_expires_at, now) && self.has_snapshot() {
-            return self.read_snapshot(|catalog| catalog.pick(country, avoid));
+        let session = self.certificate_session()?;
+        if session == current.certificate_session
+            && certificate_valid(current.certificate_expires_at, now)
+            && self.has_snapshot(&session)
+        {
+            return self.read_snapshot(&session, |catalog| catalog.pick(country, avoid));
         }
         self.ensure_certificate(client, now).await?;
         self.pick(country, avoid, now).await
@@ -117,10 +125,11 @@ impl VpnService {
         if !cached_allowed {
             self.require_session()?;
         }
-        if !self.has_snapshot() {
+        let session = self.certificate_session()?;
+        if !self.has_snapshot(&session) {
             self.refresh(now).await?;
         }
-        self.read_snapshot(|catalog| catalog.pick_excluding(country, tried))
+        self.read_snapshot(&session, |catalog| catalog.pick_excluding(country, tried))
     }
 
     /// The best server in `country` (or anywhere), avoiding `avoid`; loads the server list on
@@ -132,26 +141,54 @@ impl VpnService {
         now: i64,
     ) -> DomainResult<Peer> {
         self.require_session()?;
-        if !self.has_snapshot() {
+        let session = self.certificate_session()?;
+        if !self.has_snapshot(&session) {
             self.refresh(now).await?;
         }
-        self.read_snapshot(|catalog| catalog.pick(country, avoid))
+        self.read_snapshot(&session, |catalog| catalog.pick(country, avoid))
     }
 
     /// Registers a certificate for a key that is not a registered client (the container's own
-    /// tunnel) and returns its expiry.
-    pub async fn certify(&self, public_key: &str, device_name: &str) -> DomainResult<i64> {
+    /// tunnel) and returns its expiry and the session that issued it.
+    pub(crate) async fn certify(
+        &self,
+        public_key: &str,
+        device_name: &str,
+    ) -> DomainResult<(i64, Option<String>)> {
         self.require_session()?;
-        self.provider.certify(public_key, device_name).await
+        let session = self.certificate_session()?;
+        let result = self.provider.certify(public_key, device_name).await;
+        self.verify_session(&session)?;
+        Ok((result?, session))
+    }
+
+    pub(crate) fn certificate_session(&self) -> DomainResult<Option<String>> {
+        self.provider.certificate_session()
+    }
+
+    pub(crate) fn verify_session(&self, session: &Option<String>) -> DomainResult<()> {
+        if self.certificate_session()? == *session {
+            return Ok(());
+        }
+        Err(DomainError::business_rule(
+            "The Proton login changed while the request was in progress. Try again.",
+            "PROTON_SESSION_CHANGED",
+        ))
     }
 
     pub fn countries(&self) -> DomainResult<Vec<Country>> {
         self.require_session()?;
-        self.read_snapshot(|catalog| Ok(catalog.countries()))
+        self.read_snapshot(&self.certificate_session()?, |catalog| {
+            Ok(catalog.countries())
+        })
     }
 
     pub fn status(&self, client: &Client) -> Status {
+        let session = self.certificate_session().ok();
         let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        let snapshot = snapshot
+            .as_ref()
+            .filter(|snapshot| Some(&snapshot.session) == session.as_ref());
         let (certificate_expires_at, certificate_error) = self
             .clients
             .lock()
@@ -159,10 +196,10 @@ impl VpnService {
             .iter()
             .find(|known| known.token_hash == client.token_hash)
             .map(|client| {
-                (
-                    client.certificate_expires_at,
-                    client.certificate_error.clone(),
-                )
+                let expiry = client
+                    .certificate_expires_at
+                    .filter(|_| Some(&client.certificate_session) == session.as_ref());
+                (expiry, client.certificate_error.clone())
             })
             .unwrap_or_default();
         Status {
@@ -184,12 +221,13 @@ impl VpnService {
         mut report_failure: impl FnMut(&str, &DomainError),
     ) -> DomainResult<usize> {
         self.require_session()?;
+        let session = self.certificate_session()?;
         let due: Vec<Client> = self
             .clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|client| needs_certificate(client, now))
+            .filter(|client| needs_certificate(client, &session, now))
             .cloned()
             .collect();
         let mut renewed = 0;
@@ -206,20 +244,17 @@ impl VpnService {
     async fn ensure_certificate(&self, requested: &Client, now: i64) -> DomainResult<bool> {
         self.require_session()?;
         let client = self.registered_client(requested)?;
-        if !needs_certificate(&client, now) {
+        if !needs_certificate(&client, &self.certificate_session()?, now) {
             return Ok(false);
         }
-        let outcome = self
-            .provider
-            .certify(&client.public_key, &client.name)
-            .await;
+        let outcome = self.certify(&client.public_key, &client.name).await;
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         let index = clients
             .iter()
             .position(|stored| stored.token_hash == client.token_hash)
             .ok_or_else(|| DomainError::not_found("Client", &client.name))?;
-        let expires_at = match outcome {
-            Ok(expires_at) => expires_at,
+        let (expires_at, session) = match outcome {
+            Ok(certificate) => certificate,
             Err(error) => {
                 if !provider_unavailable(&error) {
                     clients[index].certificate_error = Some(error.code().to_owned());
@@ -227,8 +262,10 @@ impl VpnService {
                 return Err(error);
             }
         };
+        self.verify_session(&session)?;
         let mut updated = clients.clone();
         updated[index].certificate_expires_at = Some(expires_at);
+        updated[index].certificate_session = session;
         updated[index].certificate_error = None;
         self.store.save(&updated)?;
         *clients = updated;
@@ -259,16 +296,25 @@ impl VpnService {
         }
     }
 
-    fn has_snapshot(&self) -> bool {
+    fn has_snapshot(&self, session: &Option<String>) -> bool {
         self.snapshot
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.session == *session)
     }
 
-    fn read_snapshot<T>(&self, read: impl FnOnce(&Catalog) -> DomainResult<T>) -> DomainResult<T> {
+    fn read_snapshot<T>(
+        &self,
+        session: &Option<String>,
+        read: impl FnOnce(&Catalog) -> DomainResult<T>,
+    ) -> DomainResult<T> {
+        self.verify_session(session)?;
         let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
-        match snapshot.as_ref() {
+        match snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.session == *session)
+        {
             Some(snapshot) => read(&snapshot.catalog),
             None => Err(DomainError::business_rule(
                 "The server list has not been loaded yet.",
@@ -281,12 +327,12 @@ impl VpnService {
 fn provider_unavailable(error: &DomainError) -> bool {
     matches!(
         error.code(),
-        "PROTON_UNREACHABLE" | "SESSION_EXPIRED" | "NOT_LOGGED_IN"
+        "PROTON_UNREACHABLE" | "SESSION_EXPIRED" | "NOT_LOGGED_IN" | "PROTON_SESSION_CHANGED"
     )
 }
 
-fn needs_certificate(client: &Client, now: i64) -> bool {
-    certificate_due(client.certificate_expires_at, now)
+fn needs_certificate(client: &Client, session: &Option<String>, now: i64) -> bool {
+    client.certificate_session != *session || certificate_due(client.certificate_expires_at, now)
 }
 
 /// True when a key has no certificate yet or its certificate expires within
@@ -313,6 +359,7 @@ mod tests {
     const YEAR: i64 = 365 * 24 * 60 * 60;
 
     struct FakeProvider {
+        certificate_session: Mutex<Option<String>>,
         session: SessionState,
         expired: AtomicBool,
         certified: AtomicUsize,
@@ -328,6 +375,10 @@ mod tests {
             }
         }
 
+        fn certificate_session(&self) -> DomainResult<Option<String>> {
+            Ok(self.certificate_session.lock().expect("lock").clone())
+        }
+
         fn validate_public_key(&self, _public_key: &str) -> DomainResult<()> {
             Ok(())
         }
@@ -336,7 +387,12 @@ mod tests {
             Ok(Catalog {
                 max_tier: 2,
                 servers: vec![Server {
-                    name: "CH#1".to_owned(),
+                    name: self
+                        .certificate_session
+                        .lock()
+                        .expect("lock")
+                        .clone()
+                        .unwrap_or_else(|| "CH#1".to_owned()),
                     country: "CH".to_owned(),
                     tier: 2,
                     features: 0,
@@ -384,6 +440,7 @@ mod tests {
 
     fn setup(session: SessionState) -> (VpnService, Arc<FakeProvider>, Arc<MemoryStore>) {
         let provider = Arc::new(FakeProvider {
+            certificate_session: Mutex::new(None),
             session,
             expired: AtomicBool::new(false),
             certified: AtomicUsize::new(0),
@@ -410,6 +467,44 @@ mod tests {
             store.load().expect("load")[0].certificate_expires_at,
             Some(YEAR)
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_login_invalidates_the_cached_peer_and_client_certificate() {
+        let (service, provider, store) = setup(SessionState::Active);
+        *provider.certificate_session.lock().expect("lock") = Some("CH#1".to_owned());
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        assert_eq!(
+            service
+                .peer(&client, None, None, 0)
+                .await
+                .expect("peer")
+                .server_name,
+            "CH#1"
+        );
+        assert_eq!(service.status(&client).certificate_expires_at, Some(YEAR));
+
+        *provider.certificate_session.lock().expect("lock") = Some("CH#2".to_owned());
+        let status = service.status(&client);
+        assert_eq!(status.servers, 0);
+        assert_eq!(status.certificate_expires_at, None);
+        assert_eq!(
+            service
+                .peer(&client, None, None, 1)
+                .await
+                .expect("new peer")
+                .server_name,
+            "CH#2"
+        );
+        assert_eq!(
+            store.load().expect("load")[0]
+                .certificate_session
+                .as_deref(),
+            Some("CH#2")
+        );
+        assert_eq!(provider.certified.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -40,6 +40,8 @@ Passwords and codes are never logged or stored. Only the session tokens are kept
 
 Signing in again replaces the stored session before asking Proton to end the previous one. If the command reports that Proton did not confirm the previous session ended, the new session is already saved. Check the previous session in your Proton account. To end the stored session without replacing it, run `docker exec protonvpn /server logout`. If Proton does not confirm sign-out, the session file is kept so you can retry.
 
+A new sign-in refreshes the server list and reissues the broker’s WireGuard certificates for the clients and tunnel. Upgrading from a version that did not record the issuing session also requires a one-time renewal.
+
 ## Registering a Client
 
 Each router or device gets its own name and token. The client generates its WireGuard key pair and sends only the public key; the private key never leaves it.

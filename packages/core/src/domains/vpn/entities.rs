@@ -171,6 +171,8 @@ pub struct Client {
     pub token_hash: String,
     /// Unix seconds when the Proton certificate for `public_key` expires, once registered.
     pub certificate_expires_at: Option<i64>,
+    /// Identifies the login under which this certificate was issued.
+    pub certificate_session: Option<String>,
     /// The last client-specific certificate failure in this process.
     pub certificate_error: Option<String>,
 }
@@ -199,6 +201,7 @@ impl Client {
             public_key: public_key.to_owned(),
             token_hash: hash_token(token),
             certificate_expires_at: None,
+            certificate_session: None,
             certificate_error: None,
         })
     }
