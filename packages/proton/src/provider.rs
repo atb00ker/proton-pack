@@ -223,6 +223,13 @@ struct Certificate {
     expiration_time: i64,
 }
 
+fn certificate_public_key(public_key: &str) -> DomainResult<String> {
+    ed25519_pem(public_key).ok_or_else(|| {
+        DomainError::validation("The public key is not a usable WireGuard key.")
+            .with_field("publicKey")
+    })
+}
+
 #[async_trait]
 impl VpnProvider for ProtonProvider {
     fn session(&self) -> SessionState {
@@ -249,6 +256,10 @@ impl VpnProvider for ProtonProvider {
         }
     }
 
+    fn validate_public_key(&self, public_key: &str) -> DomainResult<()> {
+        certificate_public_key(public_key).map(|_| ())
+    }
+
     async fn catalog(&self) -> DomainResult<Catalog> {
         let account: Account = self.call(Method::GET, "/vpn/v2", None).await?;
         let logicals: Logicals = self
@@ -265,10 +276,7 @@ impl VpnProvider for ProtonProvider {
     }
 
     async fn certify(&self, public_key: &str, device_name: &str) -> DomainResult<i64> {
-        let pem = ed25519_pem(public_key).ok_or_else(|| {
-            DomainError::validation("The public key is not a usable WireGuard key.")
-                .with_field("publicKey")
-        })?;
+        let pem = certificate_public_key(public_key)?;
         let body = json!({
             "ClientPublicKey": pem,
             "Mode": "persistent",

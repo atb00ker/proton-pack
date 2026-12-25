@@ -80,6 +80,12 @@ impl ProtonError {
 impl From<ProtonError> for DomainError {
     fn from(error: ProtonError) -> Self {
         match &error {
+            ProtonError::Api { status, .. } if *status == 429 || *status >= 500 => {
+                DomainError::business_rule(
+                    "Proton is temporarily unavailable.",
+                    "PROTON_UNREACHABLE",
+                )
+            }
             ProtonError::Api { .. } | ProtonError::Srp(_) => {
                 DomainError::business_rule(error.explain(), "PROTON_REFUSED")
             }

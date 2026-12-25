@@ -65,4 +65,7 @@ pub struct StatusResponse {
     pub refreshed_at: Option<i64>,
     /// Unix seconds when this client's certificate expires.
     pub certificate_expires_at: Option<i64>,
+    /// Code of the last failed certificate request for this client, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate_error: Option<String>,
 }

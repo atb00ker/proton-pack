@@ -35,6 +35,7 @@ impl VpnService {
     /// Registers a client under `token`. Each name and each key is used once.
     pub fn register(&self, name: &str, public_key: &str, token: &str) -> DomainResult<Client> {
         let client = Client::new(name, public_key, token)?;
+        self.provider.validate_public_key(public_key)?;
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         if clients
             .iter()
@@ -98,7 +99,7 @@ impl VpnService {
         avoid: Option<&str>,
         now: i64,
     ) -> DomainResult<Peer> {
-        self.ensure_certificate(&client.name, now).await?;
+        self.ensure_certificate(client, now).await?;
         self.pick(country, avoid, now).await
     }
 
@@ -131,13 +132,19 @@ impl VpnService {
 
     pub fn status(&self, client: &Client) -> Status {
         let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
-        let certificate_expires_at = self
+        let (certificate_expires_at, certificate_error) = self
             .clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .find(|known| known.name == client.name)
-            .and_then(|known| known.certificate_expires_at);
+            .find(|known| known.token_hash == client.token_hash)
+            .map(|client| {
+                (
+                    client.certificate_expires_at,
+                    client.certificate_error.clone(),
+                )
+            })
+            .unwrap_or_default();
         Status {
             session: self.provider.session(),
             servers: snapshot
@@ -145,51 +152,76 @@ impl VpnService {
                 .map_or(0, |snapshot| snapshot.catalog.servers.len()),
             refreshed_at: snapshot.as_ref().map(|snapshot| snapshot.refreshed_at),
             certificate_expires_at,
+            certificate_error,
         }
     }
 
     /// Renews every certificate that expires within [`CERTIFICATE_RENEWAL_SECONDS`]. Returns
-    /// how many were renewed; stops at the first failure.
-    pub async fn renew(&self, now: i64) -> DomainResult<usize> {
+    /// how many were renewed, reporting client-specific failures and continuing past them.
+    pub async fn renew(
+        &self,
+        now: i64,
+        mut report_failure: impl FnMut(&str, &DomainError),
+    ) -> DomainResult<usize> {
         self.require_session()?;
-        let due: Vec<String> = self
+        let due: Vec<Client> = self
             .clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|client| needs_certificate(client, now))
-            .map(|client| client.name.clone())
+            .cloned()
             .collect();
-        for name in &due {
-            self.ensure_certificate(name, now).await?;
+        let mut renewed = 0;
+        for client in &due {
+            match self.ensure_certificate(client, now).await {
+                Ok(changed) => renewed += usize::from(changed),
+                Err(error) if provider_unavailable(&error) => return Err(error),
+                Err(error) => report_failure(&client.name, &error),
+            }
         }
-        Ok(due.len())
+        Ok(renewed)
     }
 
-    async fn ensure_certificate(&self, name: &str, now: i64) -> DomainResult<()> {
+    async fn ensure_certificate(&self, requested: &Client, now: i64) -> DomainResult<bool> {
         self.require_session()?;
         let Some(client) = self
             .clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .find(|client| client.name == name)
+            .find(|client| client.token_hash == requested.token_hash)
             .cloned()
         else {
-            return Err(DomainError::not_found("Client", name));
+            return Err(DomainError::not_found("Client", &requested.name));
         };
         if !needs_certificate(&client, now) {
-            return Ok(());
+            return Ok(false);
         }
-        let expires_at = self
+        let outcome = self
             .provider
             .certify(&client.public_key, &client.name)
-            .await?;
+            .await;
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(stored) = clients.iter_mut().find(|stored| stored.name == name) {
-            stored.certificate_expires_at = Some(expires_at);
-        }
-        self.store.save(&clients)
+        let index = clients
+            .iter()
+            .position(|stored| stored.token_hash == client.token_hash)
+            .ok_or_else(|| DomainError::not_found("Client", &client.name))?;
+        let expires_at = match outcome {
+            Ok(expires_at) => expires_at,
+            Err(error) => {
+                if !provider_unavailable(&error) {
+                    clients[index].certificate_error = Some(error.code().to_owned());
+                }
+                return Err(error);
+            }
+        };
+        let mut updated = clients.clone();
+        updated[index].certificate_expires_at = Some(expires_at);
+        updated[index].certificate_error = None;
+        self.store.save(&updated)?;
+        *clients = updated;
+        Ok(true)
     }
 
     fn require_session(&self) -> DomainResult<()> {
@@ -223,6 +255,13 @@ impl VpnService {
             )),
         }
     }
+}
+
+fn provider_unavailable(error: &DomainError) -> bool {
+    matches!(
+        error.code(),
+        "PROTON_UNREACHABLE" | "SESSION_EXPIRED" | "NOT_LOGGED_IN"
+    )
 }
 
 fn needs_certificate(client: &Client, now: i64) -> bool {
@@ -259,6 +298,10 @@ mod tests {
             self.session
         }
 
+        fn validate_public_key(&self, _public_key: &str) -> DomainResult<()> {
+            Ok(())
+        }
+
         async fn catalog(&self) -> DomainResult<Catalog> {
             Ok(Catalog {
                 max_tier: 2,
@@ -278,7 +321,12 @@ mod tests {
             })
         }
 
-        async fn certify(&self, _public_key: &str, _device_name: &str) -> DomainResult<i64> {
+        async fn certify(&self, _public_key: &str, device_name: &str) -> DomainResult<i64> {
+            if device_name == "broken" {
+                return Err(DomainError::validation(
+                    "The stored test key cannot be certified.",
+                ));
+            }
             self.certified.fetch_add(1, Ordering::SeqCst);
             Ok(YEAR)
         }
@@ -340,10 +388,49 @@ mod tests {
             .register("router", KEY, "token")
             .expect("registered");
         service.peer(&client, None, None, 0).await.expect("peer");
-        assert_eq!(service.renew(0).await.expect("nothing due"), 0);
+        assert_eq!(service.renew(0, |_, _| {}).await.expect("nothing due"), 0);
         let due = YEAR - CERTIFICATE_RENEWAL_SECONDS + 1;
-        assert_eq!(service.renew(due).await.expect("renewed"), 1);
+        assert_eq!(service.renew(due, |_, _| {}).await.expect("renewed"), 1);
         assert_eq!(provider.certified.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn one_bad_certificate_does_not_stop_the_rest() {
+        let (service, _, _) = setup(SessionState::Active);
+        let first = service
+            .register("first", KEY, "token-1")
+            .expect("first client");
+        let broken = service
+            .register("broken", OTHER_KEY, "token-2")
+            .expect("stored client");
+        let last = service
+            .register(
+                "last",
+                "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+                "token-3",
+            )
+            .expect("last client");
+
+        let mut failures = Vec::new();
+        let renewed = service
+            .renew(0, |name, error| {
+                failures.push((name.to_owned(), error.code().to_owned()));
+            })
+            .await
+            .expect("round completed");
+
+        assert_eq!(renewed, 2);
+        assert_eq!(
+            failures,
+            [("broken".to_owned(), "VALIDATION_ERROR".to_owned())]
+        );
+        assert_eq!(service.status(&first).certificate_expires_at, Some(YEAR));
+        assert_eq!(service.status(&last).certificate_expires_at, Some(YEAR));
+        assert_eq!(service.status(&broken).certificate_expires_at, None);
+        assert_eq!(
+            service.status(&broken).certificate_error.as_deref(),
+            Some("VALIDATION_ERROR")
+        );
     }
 
     #[tokio::test]

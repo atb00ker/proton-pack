@@ -178,18 +178,55 @@ pub async fn status(
             servers: status.servers as u64,
             refreshed_at: status.refreshed_at,
             certificate_expires_at: status.certificate_expires_at,
+            certificate_error: status.certificate_error,
         },
     }))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
     use axum::http::StatusCode;
     use proton_pack_core::SessionState;
+    use proton_pack_proton::{ApiConfig, ProtonApi, ProtonProvider};
     use serde_json::json;
 
     use crate::helpers::auth::CHALLENGE;
-    use crate::helpers::testing::{ADMIN_TOKEN, KEY, app, app_with, call, send};
+    use crate::helpers::testing::{ADMIN_TOKEN, KEY, app, app_with, call, send, tunnel_app_with};
+
+    #[tokio::test]
+    async fn refuses_a_key_the_proton_certificate_adapter_cannot_convert() {
+        let api = ProtonApi::new(ApiConfig {
+            base_url: "http://127.0.0.1:1".to_owned(),
+            app_version: "test".to_owned(),
+            user_agent: "test".to_owned(),
+        })
+        .expect("adapter");
+        let provider = ProtonProvider::new(
+            api,
+            PathBuf::from("/nonexistent/proton-pack-session.json"),
+            None,
+        )
+        .expect("provider");
+        let (app, _, _) = tunnel_app_with(true, Arc::new(provider));
+        let body = json!({ "name": "router", "publicKey": "7P///////////////////////////////////////38=" });
+        let response = call(
+            app.clone(),
+            "POST",
+            "/v1/clients",
+            Some(ADMIN_TOKEN),
+            Some(body),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        assert_eq!(response.body["field"], "publicKey");
+
+        let body = json!({ "name": "router", "publicKey": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=" });
+        let response = call(app, "POST", "/v1/clients", Some(ADMIN_TOKEN), Some(body)).await;
+        assert_eq!(response.status, StatusCode::CREATED);
+    }
 
     async fn register(app: axum::Router) -> String {
         let body = json!({ "name": "router", "publicKey": KEY });

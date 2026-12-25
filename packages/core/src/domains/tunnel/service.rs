@@ -235,6 +235,10 @@ mod tests {
             SessionState::Active
         }
 
+        fn validate_public_key(&self, _public_key: &str) -> DomainResult<()> {
+            Ok(())
+        }
+
         async fn catalog(&self) -> DomainResult<Catalog> {
             Ok(Catalog {
                 max_tier: 2,
