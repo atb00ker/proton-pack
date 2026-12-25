@@ -14,6 +14,6 @@ pub mod totp;
 
 pub use crate::api::{ApiConfig, ProtonApi};
 pub use crate::error::ProtonError;
-pub use crate::login::{Pending, sign_in, submit_code};
+pub use crate::login::{Pending, revoke, sign_in, submit_code};
 pub use crate::provider::{ProtonProvider, Relogin};
 pub use crate::session::Session;

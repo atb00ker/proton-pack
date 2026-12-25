@@ -5,16 +5,22 @@ use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
 use proton_pack_core::BoxError;
-use proton_pack_proton::{Session, sign_in, submit_code};
+use proton_pack_proton::{Session, revoke, sign_in, submit_code};
 
 use crate::config::{AppConfig, Env};
 use crate::helpers::bootstrap::proton_api;
 
 pub async fn run() -> ExitCode {
     match login().await {
-        Ok(()) => {
+        Ok(true) => {
             say("Signed in. The session is stored and the server picks it up.");
             ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            say(
+                "Signed in with the new session. Proton did not confirm the previous session ended.",
+            );
+            ExitCode::FAILURE
         }
         Err(error) => {
             say(&format!("Sign-in failed: {error}"));
@@ -23,7 +29,7 @@ pub async fn run() -> ExitCode {
     }
 }
 
-async fn login() -> Result<(), BoxError> {
+async fn login() -> Result<bool, BoxError> {
     let config = AppConfig::parse(&Env::load())?;
     let api = proton_api(&config)?;
     let username = match &config.relogin {
@@ -40,12 +46,45 @@ async fn login() -> Result<(), BoxError> {
             .await
             .map_err(|error| error.explain())?;
     }
-    save(&pending.session, &config)
+    let previous = pending
+        .session
+        .replace(&config.session_file())
+        .map_err(|error| error.explain())?;
+    let Some(previous) = previous.filter(|previous| previous.uid != pending.session.uid) else {
+        return Ok(true);
+    };
+    Ok(revoke(&api, &previous).await.is_ok())
 }
 
-fn save(session: &Session, config: &AppConfig) -> Result<(), BoxError> {
+pub async fn logout() -> ExitCode {
+    match end_session().await {
+        Ok(true) => {
+            say("Signed out. The session file is gone.");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            say("Signed out of the previous session. A newer sign-in is still stored.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            say(&format!("Sign-out failed: {error}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn end_session() -> Result<bool, BoxError> {
+    let config = AppConfig::parse(&Env::load())?;
+    let path = config.session_file();
+    let Some(session) = Session::load(&path).map_err(|error| error.explain())? else {
+        return Ok(true);
+    };
+    let api = proton_api(&config)?;
+    revoke(&api, &session)
+        .await
+        .map_err(|error| error.explain())?;
     session
-        .save(&config.session_file())
+        .remove(&path)
         .map_err(|error| error.explain().into())
 }
 
