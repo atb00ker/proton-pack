@@ -1,4 +1,4 @@
-/* Proton Pack brand kit v1. Colour tokens as light-dark() pairs. */
+/* Proton Pack brand kit v2. Colour tokens as light-dark() pairs. */
 :root {
   color-scheme: light dark;
   --proton-pack-canvas: light-dark(#f6f4fb, #100d1c);
@@ -6,18 +6,18 @@
   --proton-pack-line: light-dark(#e0dbef, #2f2850);
   --proton-pack-fg: light-dark(#1e1640, #f1eefa); /* 15.5 / 16.7 */
   --proton-pack-muted: light-dark(#5a5378, #afa8ca); /* 6.5 / 8.5 */
-  --proton-pack-accent: light-dark(#8f74f2, #8f74f2);
-  --proton-pack-accent-strong: light-dark(#5b3fd0, #a08af5);
-  --proton-pack-on-accent: light-dark(#ffffff, #100d1c); /* 6.8 / 6.8 */
-  --proton-pack-accent-text: light-dark(#5b3fd0, #b9a8f8); /* 6.3 / 9.1 */
+  --proton-pack-accent: light-dark(#8060ff, #9b7bff);
+  --proton-pack-accent-strong: light-dark(#5b38e0, #a992ff);
+  --proton-pack-on-accent: light-dark(#ffffff, #100d1c); /* 6.8 / 7.5 */
+  --proton-pack-accent-text: light-dark(#5b38e0, #c2b2ff); /* 6.2 / 10.1 */
   --proton-pack-ok: light-dark(#3f7350, #8cc0a3); /* 5.1 / 9.3 */
   --proton-pack-danger: light-dark(#a8322a, #f0918a); /* 6.1 / 8.3 */
   --proton-pack-font-heading: "Space Grotesk", "Inter", system-ui, sans-serif;
   --proton-pack-font-body: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 
   /* Logo only */
-  --proton-pack-logo-tile: #2a1f52;
-  --proton-pack-logo-shield: #8f74f2;
-  --proton-pack-logo-router: #f3eeff;
-  --proton-pack-logo-tile-on-dark: #36296a;
+  --proton-pack-logo-violet: #6d4aff;
+  --proton-pack-logo-mint: #4ff0c8;
+  --proton-pack-logo-tile: linear-gradient(135deg, #2e1f66, #1c1340);
+  --proton-pack-logo-shield: linear-gradient(135deg, #6d4aff, #4ff0c8);
 }
