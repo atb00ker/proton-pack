@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use proton_pack_core::{TunnelService, VpnService};
+use proton_pack_core::VpnService;
+
+use crate::helpers::tunnel::TunnelController;
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -55,14 +57,14 @@ async fn renew(vpn: &VpnService) {
 pub const TUNNEL_CHECK: Duration = Duration::from_secs(15);
 
 /// Connects the tunnel, then moves to another server whenever handshakes stop. Runs forever.
-pub async fn watch(tunnel: Arc<TunnelService>) {
+pub async fn watch(tunnel: Arc<TunnelController>) {
     let mut ticker = tokio::time::interval(TUNNEL_CHECK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failing: Option<String> = None;
     loop {
         ticker.tick().await;
         let before = tunnel.status(now()).server;
-        match tunnel.check(now()).await {
+        match tunnel.check().await {
             Ok(()) => {
                 failing = None;
                 let status = tunnel.status(now());
