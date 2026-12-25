@@ -15,6 +15,7 @@ Proton Pack is one `protonvpn` container (Rust, axum) that holds the Proton sess
 | HTTP and shared types | [API response patterns](.claude/skills/api-response-patterns/SKILL.md), [contracts](docs/adr/004-contracts.md), [OpenAPI](docs/openapi.md) and [Bruno tests](.claude/skills/bruno-tests/SKILL.md) |
 | Container and runtime | [Container runtime](.claude/rules/homelab.md), [container deployment](docs/deployment-container.md) and [environment variables](docs/env.md) |
 | Logs and errors | [Structured logging](.claude/rules/structured-logging.md) and [error messages](.claude/skills/dotted-error-messages/SKILL.md) |
+| Security review | [Proton Pack review](.claude/skills/proton-pack-review/SKILL.md) and [security policy](SECURITY.md) |
 | Maintenance | [Version files](.claude/skills/version-bump/SKILL.md), [dependency updates](docs/dependency-updates.md) and [template conventions](https://github.com/atb00ker/template-rust-init/blob/main/docs/template/README.md) |
 
 The [package map](README.md#package-map) describes the checkout. Read applicable [path rules](.claude/rules/) for the files you touch. The API uses port 3000 by default.
