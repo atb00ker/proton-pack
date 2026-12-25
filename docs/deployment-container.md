@@ -63,23 +63,24 @@ A state-volume backup can restore old client tokens, a Proton session, and the t
 
 ## Tunnel for Other Containers
 
-With `PROTONPACK_TUNNEL=true` the container connects to Proton itself. Containers that use `network_mode: "service:protonvpn"` share its network and go out through the tunnel. The host and other containers keep their own routes. The Compose example runs the tunnel with the router API off. On a rootful Docker host, create a private state directory owned by the tunnel's runtime user before starting it.
+With `PROTONPACK_TUNNEL=true` the container connects to Proton itself. Containers that use `network_mode: "service:protonvpn"` share its network and go out through the tunnel. The host and other containers keep their own routes. The Compose example runs the tunnel with the router API off. On a rootful Docker host, create a private state directory owned by the tunnel's runtime user before starting it. Give the joined workload a resolver file that sends its DNS through Proton.
 
 ```bash
 sudo install -d -m 0700 -o root -g root /var/lib/proton-pack-tunnel
+printf 'nameserver 10.2.0.1\n' | sudo tee /etc/proton-pack/tunnel-resolv.conf >/dev/null
 ```
 
 ```yaml
 services:
   protonvpn:
     image: proton-pack
+    restart: unless-stopped
     user: "0:0"
     read_only: true
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
     sysctls:
       net.ipv4.conf.all.src_valid_mark: 1
-    dns: [9.9.9.9]
     environment:
       ENVIRONMENT: production
       PROTONPACK_SERVER: "false"
@@ -94,8 +95,11 @@ services:
 
   downloader:
     image: example/downloader
+    restart: "no"
     network_mode: "service:protonvpn"
     cap_drop: [NET_RAW]
+    volumes:
+      - /etc/proton-pack/tunnel-resolv.conf:/etc/resolv.conf:ro
     depends_on:
       protonvpn:
         condition: service_healthy
@@ -107,13 +111,15 @@ The settings the tunnel needs, and why.
 | --- | --- |
 | `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]`, and `user: "0:0"` | The tunnel keeps only the capability needed to configure WireGuard, routes, and the firewall. The private state directory and its files must be owned by the runtime user. Broker-only deployments default to UID `10001` |
 | `net.ipv4.conf.all.src_valid_mark: 1` | Lets replies to the tunnel's own marked packets through; the container cannot set it itself |
-| `dns` | A public resolver, reached through the tunnel once it is up. Proton's resolver `10.2.0.1` answers only inside the tunnel, so the first sign-in and server list could not resolve Proton's API with it |
+| `PROTONPACK_CONTROL_DNS` | The broker's own marked DNS queries reach this public resolver over the uplink, including during sign-in or tunnel failure |
+| Workload `/etc/resolv.conf` | Joined workloads send DNS to `10.2.0.1` through the tunnel. The output firewall blocks Docker's embedded resolver and direct outbound port 53 traffic |
 | `condition: service_healthy` | The health check (`/server health`, built into the image) passes only while handshakes are fresh, so joined containers start once traffic flows through Proton |
+| Restart policies | Docker may restart the broker itself. Joined workloads use Compose's health dependency on each startup and have engine-level automatic restart disabled |
 | `cap_drop: [NET_RAW]` | Apply this to each joined container to prevent raw Ethernet frames from bypassing the namespace's IP output firewall |
 
 The host needs WireGuard (Linux 5.6 and later include it) and inet nftables support. The interface is `proton0` with the address `10.2.0.2/32`. The output firewall admits IPv4 through the tunnel interface and the networks in `PROTONPACK_LOCAL_NETWORKS`, which keep the published API reachable from the LAN. IPv6 is available only on loopback. WireGuard's marked UDP packets are admitted only for the current peer address and port.
 
-Run `docker exec -it protonvpn /server login` once, as for the router API. The tunnel connects within 15 seconds of a valid session and moves to another server in the same country when handshakes stop for three minutes. The firewall is installed before configuring the first peer. It remains in the network namespace during peer changes and when the broker process exits. Until the broker can choose its first peer, traffic of the container itself goes out directly. Use the health check to delay starting joined containers until the tunnel is up.
+Run `docker exec -it protonvpn /server login` once, as for the router API. The output firewall is installed before the broker opens its listener or contacts Proton. The broker accesses Proton over marked HTTPS on port 443 and authorizes only addresses returned by its resolver. Its control traffic can continue while the tunnel is down. The firewall remains in the network namespace during peer changes and when the broker process exits. After an engine restart, bring joined workloads back with `docker compose up -d` so their health dependency is evaluated again.
 
 Check or switch the tunnel with the administrator token.
 

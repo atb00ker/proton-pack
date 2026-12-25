@@ -31,6 +31,13 @@ const KEEPALIVE_SECONDS: u16 = 25;
 const MTU: u32 = 1420;
 const SRC_VALID_MARK: &str = "/proc/sys/net/ipv4/conf/all/src_valid_mark";
 
+/// Mark for the broker's own Proton API and resolver sockets. WireGuard chooses its own mark.
+pub const CONTROL_MARK: u32 = 0x5050_0001;
+
+pub fn authorize_proton_addresses(addresses: &[Ipv4Addr]) -> std::io::Result<()> {
+    firewall::authorize(addresses)
+}
+
 struct Interface {
     api: WGApi<Kernel>,
     peer_key: Key,
@@ -41,17 +48,27 @@ pub struct KernelTunnel {
     name: String,
     local_networks: Vec<Network>,
     interface: Mutex<Option<Interface>>,
+    logs_dns_denials: bool,
 }
 
 impl KernelTunnel {
     /// `local_networks` keep reaching the container directly (the LAN that publishes the API);
     /// everything else goes through the tunnel.
-    pub fn new(name: &str, local_networks: Vec<Network>) -> Self {
-        Self {
+    pub fn new(name: &str, local_networks: Vec<Network>, resolver: Ipv4Addr) -> DomainResult<Self> {
+        let logs_dns_denials = firewall::install(name, &local_networks, resolver)
+            .map_err(|error| DomainError::internal("wireguard.firewall.configure.failed", error))?;
+        routes::control_egress(CONTROL_MARK)
+            .map_err(|error| DomainError::internal("wireguard.routes.control.failed", error))?;
+        Ok(Self {
             name: name.to_owned(),
             local_networks,
             interface: Mutex::new(None),
-        }
+            logs_dns_denials,
+        })
+    }
+
+    pub fn logs_dns_denials(&self) -> bool {
+        self.logs_dns_denials
     }
 
     fn create(&self, private_key: &str, peer: &WireguardPeer) -> DomainResult<WGApi<Kernel>> {
@@ -124,7 +141,7 @@ impl TunnelDriver for KernelTunnel {
         if let Some(current) = interface.as_mut() {
             current.usable = false;
         }
-        firewall::apply(&self.name, &self.local_networks, None)
+        firewall::configure_peer(None)
             .map_err(|error| DomainError::internal("wireguard.firewall.configure.failed", error))?;
         match interface.as_mut() {
             None => {
@@ -161,14 +178,14 @@ impl TunnelDriver for KernelTunnel {
             .read_interface_data()
             .map_err(|error| DomainError::internal("wireguard.interface.read.failed", error))?
             .fwmark
-            .filter(|mark| *mark != 0)
+            .filter(|mark| *mark != 0 && *mark != CONTROL_MARK)
             .ok_or_else(|| {
                 DomainError::internal(
                     "wireguard.firewall.mark.missing",
                     "WireGuard mark unavailable",
                 )
             })?;
-        firewall::apply(&self.name, &self.local_networks, Some((mark, endpoint)))
+        firewall::configure_peer(Some((mark, endpoint)))
             .map_err(|error| DomainError::internal("wireguard.firewall.configure.failed", error))?;
         current.usable = true;
         Ok(())

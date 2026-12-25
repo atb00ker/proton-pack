@@ -21,6 +21,10 @@ pub enum ProtonError {
     RateLimited { retry_after_seconds: Option<u64> },
     #[error("proton.http.failed")]
     Http(#[source] reqwest::Error),
+    #[error("proton.control.request.failed")]
+    Marked(#[source] std::io::Error),
+    #[error("proton.control.endpoint.invalid")]
+    ControlEndpoint,
     #[error("proton.session.file.failed")]
     File(#[source] std::io::Error),
     #[error("proton.session.file.invalid")]
@@ -40,7 +44,7 @@ impl ProtonError {
     /// or a rate limit.
     pub fn is_temporary(&self) -> bool {
         match self {
-            Self::Http(_) | Self::RateLimited { .. } => true,
+            Self::Http(_) | Self::Marked(_) | Self::RateLimited { .. } => true,
             Self::Api { status, .. } => *status == 429 || *status >= 500,
             _ => false,
         }
@@ -70,7 +74,10 @@ impl ProtonError {
             }
             Self::Srp(reason) => format!("The Proton sign-in exchange failed: {reason}."),
             Self::Unauthorized => "Proton no longer accepts the stored session.".to_owned(),
-            Self::Http(_) => "Proton could not be reached.".to_owned(),
+            Self::Http(_) | Self::Marked(_) => "Proton could not be reached.".to_owned(),
+            Self::ControlEndpoint => {
+                "Tunnel mode needs a Proton HTTPS endpoint on port 443.".to_owned()
+            }
             Self::RateLimited { .. } => "Proton asked the broker to retry later.".to_owned(),
             Self::File(_) | Self::Json(_) => {
                 "The stored session could not be read or written.".to_owned()
@@ -102,10 +109,13 @@ impl From<ProtonError> for DomainError {
             ProtonError::Unauthorized => {
                 DomainError::business_rule(error.explain(), "SESSION_EXPIRED")
             }
-            ProtonError::Http(_) => {
+            ProtonError::Http(_) | ProtonError::Marked(_) => {
                 DomainError::business_rule(error.explain(), "PROTON_UNREACHABLE")
             }
-            ProtonError::File(_) | ProtonError::Json(_) | ProtonError::TotpSecret => {
+            ProtonError::File(_)
+            | ProtonError::Json(_)
+            | ProtonError::TotpSecret
+            | ProtonError::ControlEndpoint => {
                 let key = error.to_string();
                 DomainError::internal(key, error)
             }

@@ -39,6 +39,7 @@ Unknown `PROTONPACK_*` or `PROTON_*` settings also stop startup. Docker and Kube
 | `PROTONPACK_COUNTRY` | No | none | Two-letter country code at startup; the best server anywhere when unset. `PUT /v1/tunnel` changes it until the next restart |
 | `PROTONPACK_LOCAL_NETWORKS` | No | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | IPv4 networks that keep reaching the container directly, so the LAN can still call the published API; everything else goes through the tunnel |
 | `PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS` | No | `false` | Explicitly allow nonlocal prefixes in `PROTONPACK_LOCAL_NETWORKS`. Traffic to those prefixes goes directly outside the tunnel |
+| `PROTONPACK_CONTROL_DNS` | No | `9.9.9.9` | Direct IPv4 resolver for the broker's Proton API when the tunnel is enabled. Joined workloads use Proton's tunnel resolver instead |
 
 Turning both `PROTONPACK_SERVER` and `PROTONPACK_TUNNEL` off stops the process with `api.config.nothing-to-run`. The Proton session runs whenever either is on. The tunnel keeps its key pair in `tunnel.json` in `STATE_DIR` (mode `0600`).
 Use `true` or `false` for `PROTONPACK_TUNNEL` when setting it explicitly. Set `PROTONPACK_COUNTRY` and `PROTONPACK_LOCAL_NETWORKS` only when the tunnel is enabled. The startup log reports both modes, and `server health` prints the configured tunnel mode before checking readiness.

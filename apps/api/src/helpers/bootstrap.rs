@@ -9,7 +9,7 @@ use proton_pack_core::{BoxError, TunnelService, VpnService};
 use proton_pack_logger::LoggerOptions;
 use proton_pack_proton::{ApiConfig, ProtonApi, ProtonProvider, Relogin};
 use proton_pack_state::{FileClientStore, FileTunnelKeyStore};
-use proton_pack_wireguard::KernelTunnel;
+use proton_pack_wireguard::{CONTROL_MARK, KernelTunnel, authorize_proton_addresses};
 
 use crate::config::{AppConfig, Env};
 use crate::helpers::tunnel::TunnelController;
@@ -33,6 +33,23 @@ impl ApiContext {
             environment: config.environment,
             level: config.log_level,
         })?;
+        let driver = config
+            .tunnel
+            .as_ref()
+            .map(|settings| {
+                KernelTunnel::new(
+                    TUNNEL_INTERFACE,
+                    settings.local_networks.clone(),
+                    settings.resolver,
+                )
+            })
+            .transpose()?;
+        if driver
+            .as_ref()
+            .is_some_and(|driver| !driver.logs_dns_denials())
+        {
+            tracing::warn!("api.tunnel.firewall.dns-logging-unavailable");
+        }
 
         let admin_token = match &config.admin_token_file {
             Some(path) => read_admin_token(path)?,
@@ -53,17 +70,16 @@ impl ApiContext {
         let store = FileClientStore::new(config.clients_file());
         let vpn = Arc::new(VpnService::new(Arc::new(provider), Arc::new(store))?);
 
-        let tunnel = match &config.tunnel {
-            Some(settings) => Some(Arc::new(TunnelController::new(TunnelService::new(
-                vpn.clone(),
-                Arc::new(KernelTunnel::new(
-                    TUNNEL_INTERFACE,
-                    settings.local_networks.clone(),
-                )),
-                Arc::new(FileTunnelKeyStore::new(config.tunnel_file())),
-                settings.country.as_deref(),
-            )?))),
-            None => None,
+        let tunnel = match (driver, &config.tunnel) {
+            (Some(driver), Some(settings)) => {
+                Some(Arc::new(TunnelController::new(TunnelService::new(
+                    vpn.clone(),
+                    Arc::new(driver),
+                    Arc::new(FileTunnelKeyStore::new(config.tunnel_file())),
+                    settings.country.as_deref(),
+                )?)))
+            }
+            _ => None,
         };
 
         let app = create_app(AppDependencies {
@@ -83,11 +99,20 @@ impl ApiContext {
 }
 
 pub fn proton_api(config: &AppConfig) -> Result<ProtonApi, BoxError> {
-    Ok(ProtonApi::new(ApiConfig {
+    let api = ApiConfig {
         base_url: config.proton_api_url.clone(),
         app_version: config.proton_app_version.clone(),
         user_agent: config.proton_user_agent.clone(),
-    })?)
+    };
+    match &config.tunnel {
+        Some(tunnel) => Ok(ProtonApi::with_marked_control(
+            api,
+            CONTROL_MARK,
+            tunnel.resolver,
+            authorize_proton_addresses,
+        )?),
+        None => Ok(ProtonApi::new(api)?),
+    }
 }
 
 /// Reads a secret file, trimming the trailing newline. Fails with `key` and no contents.

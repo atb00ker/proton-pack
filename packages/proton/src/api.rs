@@ -1,5 +1,9 @@
 //! HTTP calls to Proton's API.
 
+#[cfg(target_os = "linux")]
+use std::io;
+#[cfg(target_os = "linux")]
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, SystemTime};
 
 use reqwest::{Method, StatusCode};
@@ -7,6 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::ProtonError;
+#[cfg(target_os = "linux")]
+use crate::marked::MarkedTransport;
 
 /// Where and as whom the container talks to Proton.
 #[derive(Clone, Debug)]
@@ -27,6 +33,8 @@ pub struct Credentials<'a> {
 
 pub struct ProtonApi {
     http: reqwest::Client,
+    #[cfg(target_os = "linux")]
+    marked: Option<MarkedTransport>,
     config: ApiConfig,
 }
 
@@ -45,7 +53,38 @@ impl ProtonApi {
             .redirect(redirect)
             .build()
             .map_err(ProtonError::Http)?;
-        Ok(Self { http, config })
+        Ok(Self {
+            http,
+            #[cfg(target_os = "linux")]
+            marked: None,
+            config,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_marked_control(
+        config: ApiConfig,
+        mark: u32,
+        resolver: Ipv4Addr,
+        authorize: impl Fn(&[Ipv4Addr]) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Result<Self, ProtonError> {
+        let endpoint =
+            reqwest::Url::parse(&config.base_url).map_err(|_| ProtonError::ControlEndpoint)?;
+        let loopback = endpoint.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        });
+        if endpoint.scheme() == "http" && loopback {
+            return Self::new(config);
+        }
+        if endpoint.scheme() != "https" || endpoint.port_or_known_default() != Some(443) {
+            return Err(ProtonError::ControlEndpoint);
+        }
+        let mut api = Self::new(config)?;
+        api.marked =
+            Some(MarkedTransport::new(mark, resolver, authorize).map_err(ProtonError::Marked)?);
+        Ok(api)
     }
 
     /// Sends a request and decodes a successful body (`Code` 1000 or 1001).
@@ -75,36 +114,68 @@ impl ProtonApi {
         if let Some(body) = body {
             request = request.json(body);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(transport) = &self.marked {
+            let request = request.build().map_err(ProtonError::Http)?;
+            let body = request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .unwrap_or_default();
+            let mut marked = hyper::Request::builder()
+                .method(request.method().clone())
+                .uri(request.url().as_str())
+                .body(body.to_vec())
+                .map_err(|error| ProtonError::Marked(io::Error::other(error)))?;
+            *marked.headers_mut() = request.headers().clone();
+            let response = transport.send(marked).await.map_err(ProtonError::Marked)?;
+            let status = response.status();
+            check_status(status, response.headers())?;
+            let value = serde_json::from_slice(response.body())
+                .map_err(|error| ProtonError::Marked(io::Error::other(error)))?;
+            return decode(status, value);
+        }
+
         let response = request.send().await.map_err(ProtonError::Http)?;
         let status = response.status();
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ProtonError::Unauthorized);
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after_seconds = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|header| header.to_str().ok())
-                .and_then(|header| retry_after(header, SystemTime::now()));
-            return Err(ProtonError::RateLimited {
-                retry_after_seconds,
-            });
-        }
-        let value: Value = response.json().await.map_err(ProtonError::Http)?;
-        let code = value.get("Code").and_then(Value::as_i64).unwrap_or(0);
-        if !status.is_success() || !matches!(code, 1000 | 1001) {
-            return Err(ProtonError::Api {
-                status: status.as_u16(),
-                code,
-                message: value
-                    .get("Error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("no message")
-                    .to_owned(),
-            });
-        }
-        serde_json::from_value(value).map_err(ProtonError::Json)
+        check_status(status, response.headers())?;
+        let value = response.json().await.map_err(ProtonError::Http)?;
+        decode(status, value)
     }
+}
+
+fn decode<T: DeserializeOwned>(status: StatusCode, value: Value) -> Result<T, ProtonError> {
+    let code = value.get("Code").and_then(Value::as_i64).unwrap_or(0);
+    if !status.is_success() || !matches!(code, 1000 | 1001) {
+        return Err(ProtonError::Api {
+            status: status.as_u16(),
+            code,
+            message: value
+                .get("Error")
+                .and_then(Value::as_str)
+                .unwrap_or("no message")
+                .to_owned(),
+        });
+    }
+    serde_json::from_value(value).map_err(ProtonError::Json)
+}
+
+fn check_status(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<(), ProtonError> {
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(ProtonError::Unauthorized);
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after_seconds = headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|header| retry_after(header, SystemTime::now()));
+        return Err(ProtonError::RateLimited {
+            retry_after_seconds,
+        });
+    }
+    Ok(())
 }
 
 fn retry_after(value: &str, now: SystemTime) -> Option<u64> {
