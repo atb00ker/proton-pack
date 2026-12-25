@@ -1,5 +1,6 @@
 //! Configuration parsed from environment variables. See `docs/env.md`.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ pub struct TunnelConfig {
     pub country: Option<String>,
     /// Networks that keep reaching the container directly instead of through the tunnel.
     pub local_networks: Vec<Network>,
+    /// Direct DNS for the broker's control connections.
+    pub resolver: Ipv4Addr,
 }
 
 /// Private networks: the LAN that reaches the published API, and Docker's own networks.
@@ -36,6 +39,7 @@ const PROTON_SETTINGS: &[&str] = &[
     "PROTONPACK_COUNTRY",
     "PROTONPACK_LOCAL_NETWORKS",
     "PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS",
+    "PROTONPACK_CONTROL_DNS",
     "PROTONPACK_ADMIN_TOKEN_FILE",
     "PROTON_API_URL",
     "PROTON_APP_VERSION",
@@ -216,6 +220,7 @@ fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
             "PROTONPACK_COUNTRY",
             "PROTONPACK_LOCAL_NETWORKS",
             "PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS",
+            "PROTONPACK_CONTROL_DNS",
         ] {
             if env.contains(name) {
                 parser.reject(name);
@@ -224,6 +229,14 @@ fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
         return None;
     }
     let allow_public = parser.parse_or("PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS", false);
+    let resolver = parser.parse_or("PROTONPACK_CONTROL_DNS", Ipv4Addr::new(9, 9, 9, 9));
+    if resolver.is_loopback()
+        || resolver.is_unspecified()
+        || resolver.is_multicast()
+        || resolver.is_broadcast()
+    {
+        parser.reject("PROTONPACK_CONTROL_DNS");
+    }
     let country = parser.optional("PROTONPACK_COUNTRY");
     let networks = parser
         .optional("PROTONPACK_LOCAL_NETWORKS")
@@ -252,6 +265,7 @@ fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
     Some(TunnelConfig {
         country,
         local_networks,
+        resolver,
     })
 }
 

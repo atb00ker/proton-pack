@@ -7,6 +7,8 @@ pub mod api;
 pub mod error;
 pub mod keys;
 pub mod login;
+#[cfg(target_os = "linux")]
+mod marked;
 pub mod provider;
 pub mod session;
 pub mod srp;

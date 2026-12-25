@@ -11,6 +11,7 @@ use netlink_packet_core::{
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleHeader, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::constants::NETLINK_ROUTE;
 use netlink_sys::{Socket, SocketAddr};
@@ -88,6 +89,26 @@ pub fn add(network: Network, via: &Via) -> io::Result<()> {
         Via::Device(index) => RouteAttribute::Oif(*index),
     });
     match request(RouteNetlinkMessage::NewRoute(message)) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
+/// The control connection must use the main table before the WireGuard default rule.
+pub fn control_egress(mark: u32) -> io::Result<()> {
+    let mut message = RuleMessage::default();
+    message.header = RuleHeader {
+        family: AddressFamily::Inet,
+        table: RouteHeader::RT_TABLE_MAIN,
+        action: RuleAction::ToTable,
+        ..RuleHeader::default()
+    };
+    message.attributes = vec![
+        RuleAttribute::Priority(100),
+        RuleAttribute::FwMark(mark),
+        RuleAttribute::FwMask(u32::MAX),
+    ];
+    match request(RouteNetlinkMessage::NewRule(message)) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         result => result,
     }

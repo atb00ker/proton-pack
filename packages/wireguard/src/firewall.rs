@@ -1,18 +1,20 @@
 //! Network namespace output policy. Every update is a single nftables transaction.
 
 use std::io;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage,
+    DefaultNla, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage,
     NetlinkPayload,
 };
 use netlink_packet_netfilter::nftables::{
     Bitwise, ChainAttribute, ChainMessage, Cmp, DataAttribute, Expressions, Hook, Immediate,
-    InetHookNumber, Meta, MetaKey, NfTablesMessage, Operator, Payload, Register, RuleAttribute,
-    RuleMessage, TableAttribute, TableMessage, Verdict, VerdictAttribute,
+    InetHookNumber, ListAttribute, Lookup, Meta, MetaKey, NfTablesMessage, Operator, Payload,
+    Register, RuleAttribute, RuleMessage, SetAttribute, SetDescription, SetElementAttribute,
+    SetElementList, SetElementMessage, SetFlags, SetMessage, TableAttribute, TableMessage, Verdict,
+    VerdictAttribute,
 };
 use netlink_packet_netfilter::none::ControlMessage;
 use netlink_packet_netfilter::{
@@ -25,19 +27,47 @@ use crate::routes::Network;
 
 const TABLE: &str = "proton_pack";
 const CHAIN: &str = "output";
+const PEER_CHAIN: &str = "wireguard";
+const PROTON_HOSTS: &str = "proton_hosts";
 const ACCEPT: u32 = 1;
 const DROP: u32 = 0;
 const IPV4: u8 = 2;
+const TCP: u8 = 6;
 const UDP: u8 = 17;
 const NETWORK_HEADER: u32 = 1;
 const TRANSPORT_HEADER: u32 = 2;
 const IPV4_DESTINATION: u32 = 16;
-const UDP_DESTINATION: u32 = 2;
+const DESTINATION_PORT: u32 = 2;
+const DNS_PORT: u16 = 53;
+const HTTPS_PORT: u16 = 443;
+const DOCKER_DNS: [u8; 4] = [127, 0, 0, 11];
+const HOST_TIMEOUT_MS: u64 = 300_000;
 
-pub fn apply(
+pub fn install(
     interface: &str,
     local_networks: &[Network],
-    wireguard: Option<(u32, SocketAddrV4)>,
+    resolver: Ipv4Addr,
+) -> io::Result<bool> {
+    match install_policy(interface, local_networks, resolver, true) {
+        Ok(()) => Ok(true),
+        // Packet logging can be supplied by a separate host kernel module.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) =>
+        {
+            install_policy(interface, local_networks, resolver, false).map(|()| false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn install_policy(
+    interface: &str,
+    local_networks: &[Network],
+    resolver: Ipv4Addr,
+    log_dns: bool,
 ) -> io::Result<()> {
     let table = TableMessage {
         attributes: vec![TableAttribute::Name(TABLE.to_owned())],
@@ -56,19 +86,82 @@ pub fn apply(
     };
     let mut tunnel = vec![meta(MetaKey::Nfproto), equals(&[IPV4])];
     tunnel.extend(outgoing_interface(interface)?);
+    let hosts = SetMessage {
+        attributes: vec![
+            SetAttribute::Table(TABLE.to_owned()),
+            SetAttribute::Name(PROTON_HOSTS.to_owned()),
+            SetAttribute::Flags(SetFlags::Timeout),
+            SetAttribute::KeyType(7), // nftables ipv4_addr
+            SetAttribute::KeyLen(4),
+            SetAttribute::Timeout(HOST_TIMEOUT_MS),
+            SetAttribute::Description(vec![SetDescription::Size(64)]),
+            SetAttribute::Id(1),
+        ],
+    };
+    let peer = ChainMessage {
+        attributes: vec![
+            ChainAttribute::Table(TABLE.to_owned()),
+            ChainAttribute::Name(PEER_CHAIN.to_owned()),
+        ],
+    };
     let mut operations = vec![
         (
             NfTablesMessage::NewTable(table.clone()),
             NLM_F_CREATE | NLM_F_EXCL,
         ),
         (NfTablesMessage::NewChain(chain), NLM_F_CREATE | NLM_F_EXCL),
-        allow(outgoing_interface("lo")?.into()),
-        allow(tunnel),
+        (NfTablesMessage::NewChain(peer), NLM_F_CREATE | NLM_F_EXCL),
+        (NfTablesMessage::NewSet(hosts), NLM_F_CREATE | NLM_F_EXCL),
     ];
-    operations.extend(local_networks.iter().map(|network| allow_network(*network)));
-    if let Some((mark, endpoint)) = wireguard {
-        operations.push(allow_peer(mark, endpoint));
+    operations.extend(deny_dns(
+        vec![
+            meta(MetaKey::Nfproto),
+            equals(&[IPV4]),
+            payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
+            equals(&DOCKER_DNS),
+        ],
+        log_dns,
+    ));
+    operations.push(allow(CHAIN, outgoing_interface("lo")?.into()));
+    for protocol in [UDP, TCP] {
+        let mut dns = marked_port(crate::CONTROL_MARK, protocol, DNS_PORT);
+        dns.extend([
+            payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
+            equals(&resolver.octets()),
+        ]);
+        operations.push(allow(CHAIN, dns));
     }
+    let mut https = marked_port(crate::CONTROL_MARK, TCP, HTTPS_PORT);
+    https.extend([
+        payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
+        Expressions::Lookup(vec![
+            Lookup::Set(PROTON_HOSTS.to_owned()),
+            Lookup::SetId(1),
+            Lookup::SourceRegister(Register::Reg1),
+        ]),
+    ]);
+    operations.push(allow(CHAIN, https));
+    operations.push(rule(
+        CHAIN,
+        vec![
+            meta(MetaKey::Mark),
+            equals(&crate::CONTROL_MARK.to_ne_bytes()),
+        ],
+        vec![VerdictAttribute::Code(Verdict::Other(DROP))],
+    ));
+    operations.push(allow(CHAIN, tunnel));
+    for protocol in [UDP, TCP] {
+        operations.extend(deny_dns(ipv4_port(protocol, DNS_PORT), log_dns));
+    }
+    operations.extend(local_networks.iter().map(|network| allow_network(*network)));
+    operations.push(rule(
+        CHAIN,
+        Vec::new(),
+        vec![
+            VerdictAttribute::Code(Verdict::Jump),
+            VerdictAttribute::Chain(PEER_CHAIN.to_owned()),
+        ],
+    ));
 
     match transaction(&operations) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -77,6 +170,75 @@ pub fn apply(
         }
         result => result,
     }
+}
+
+fn deny_dns(expressions: Vec<Expressions>, log: bool) -> Vec<(NfTablesMessage, u16)> {
+    let mut rules = Vec::new();
+    if log {
+        let mut logged = expressions.clone();
+        logged.extend([
+            Expressions::Other {
+                expression_type: "limit".to_owned(),
+                attributes: vec![
+                    DefaultNla::new(1, 1_u64.to_be_bytes().to_vec()), // NFTA_LIMIT_RATE
+                    DefaultNla::new(2, 60_u64.to_be_bytes().to_vec()), // NFTA_LIMIT_UNIT
+                    DefaultNla::new(3, 1_u32.to_be_bytes().to_vec()), // NFTA_LIMIT_BURST
+                ],
+            },
+            Expressions::Other {
+                expression_type: "log".to_owned(),
+                attributes: vec![
+                    DefaultNla::new(2, b"proton-pack: direct DNS blocked \0".to_vec()), // NFTA_LOG_PREFIX
+                ],
+            },
+        ]);
+        rules.push(rule(CHAIN, logged, Vec::new()));
+    }
+    rules.push(rule(
+        CHAIN,
+        expressions,
+        vec![VerdictAttribute::Code(Verdict::Other(DROP))],
+    ));
+    rules
+}
+
+pub fn configure_peer(peer: Option<(u32, SocketAddrV4)>) -> io::Result<()> {
+    let flush = RuleMessage {
+        attributes: vec![
+            RuleAttribute::Table(TABLE.to_owned()),
+            RuleAttribute::Chain(PEER_CHAIN.to_owned()),
+        ],
+    };
+    let mut operations = vec![(NfTablesMessage::DeleteRule(flush), 0)];
+    if let Some((mark, endpoint)) = peer {
+        let mut expressions = marked_port(mark, UDP, endpoint.port());
+        expressions.extend([
+            payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
+            equals(&endpoint.ip().octets()),
+        ]);
+        operations.push(allow(PEER_CHAIN, expressions));
+    }
+    transaction(&operations)
+}
+
+pub fn authorize(addresses: &[Ipv4Addr]) -> io::Result<()> {
+    let elements = addresses
+        .iter()
+        .map(|address| {
+            ListAttribute::Element(vec![
+                SetElementAttribute::Key(DataAttribute::Value(address.octets().to_vec())),
+                SetElementAttribute::Timeout(HOST_TIMEOUT_MS),
+            ])
+        })
+        .collect();
+    let element = SetElementMessage {
+        attributes: vec![
+            SetElementList::Table(TABLE.to_owned()),
+            SetElementList::Set(PROTON_HOSTS.to_owned()),
+            SetElementList::Elements(elements),
+        ],
+    };
+    transaction(&[(NfTablesMessage::NewSetElement(element), NLM_F_CREATE)])
 }
 
 fn outgoing_interface(name: &str) -> io::Result<[Expressions; 2]> {
@@ -95,47 +257,64 @@ fn allow_network(network: Network) -> (NfTablesMessage, u16) {
     let mask = u32::MAX
         .checked_shl(32 - u32::from(network.prefix))
         .unwrap_or(0);
-    allow(vec![
-        meta(MetaKey::Nfproto),
-        equals(&[IPV4]),
-        payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
-        Expressions::Bitwise(vec![
-            Bitwise::SourceRegister(Register::Reg1),
-            Bitwise::DestinationRegister(Register::Reg1),
-            Bitwise::Length(4),
-            Bitwise::Mask(DataAttribute::Value(mask.to_be_bytes().to_vec())),
-            Bitwise::Xor(DataAttribute::Value(vec![0; 4])),
-        ]),
-        equals(&network.address.octets()),
-    ])
+    allow(
+        CHAIN,
+        vec![
+            meta(MetaKey::Nfproto),
+            equals(&[IPV4]),
+            payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
+            Expressions::Bitwise(vec![
+                Bitwise::SourceRegister(Register::Reg1),
+                Bitwise::DestinationRegister(Register::Reg1),
+                Bitwise::Length(4),
+                Bitwise::Mask(DataAttribute::Value(mask.to_be_bytes().to_vec())),
+                Bitwise::Xor(DataAttribute::Value(vec![0; 4])),
+            ]),
+            equals(&network.address.octets()),
+        ],
+    )
 }
 
-fn allow_peer(mark: u32, endpoint: SocketAddrV4) -> (NfTablesMessage, u16) {
-    allow(vec![
-        meta(MetaKey::Mark),
-        equals(&mark.to_ne_bytes()),
+fn ipv4_port(protocol: u8, port: u16) -> Vec<Expressions> {
+    vec![
         meta(MetaKey::Nfproto),
         equals(&[IPV4]),
         meta(MetaKey::L4Proto),
-        equals(&[UDP]),
-        payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
-        equals(&endpoint.ip().octets()),
-        payload(TRANSPORT_HEADER, UDP_DESTINATION, 2),
-        equals(&endpoint.port().to_be_bytes()),
-    ])
+        equals(&[protocol]),
+        payload(TRANSPORT_HEADER, DESTINATION_PORT, 2),
+        equals(&port.to_be_bytes()),
+    ]
 }
 
-fn allow(mut expressions: Vec<Expressions>) -> (NfTablesMessage, u16) {
-    expressions.push(Expressions::Immediate(vec![
-        Immediate::DestinationRegister(Register::Verdict),
-        Immediate::Data(DataAttribute::Verdict(vec![VerdictAttribute::Code(
-            Verdict::Other(ACCEPT),
-        )])),
-    ]));
+fn marked_port(mark: u32, protocol: u8, port: u16) -> Vec<Expressions> {
+    let mut expressions = vec![meta(MetaKey::Mark), equals(&mark.to_ne_bytes())];
+    expressions.extend(ipv4_port(protocol, port));
+    expressions
+}
+
+fn allow(chain: &str, expressions: Vec<Expressions>) -> (NfTablesMessage, u16) {
+    rule(
+        chain,
+        expressions,
+        vec![VerdictAttribute::Code(Verdict::Other(ACCEPT))],
+    )
+}
+
+fn rule(
+    chain: &str,
+    mut expressions: Vec<Expressions>,
+    verdict: Vec<VerdictAttribute>,
+) -> (NfTablesMessage, u16) {
+    if !verdict.is_empty() {
+        expressions.push(Expressions::Immediate(vec![
+            Immediate::DestinationRegister(Register::Verdict),
+            Immediate::Data(DataAttribute::Verdict(verdict)),
+        ]));
+    }
     let rule = RuleMessage {
         attributes: vec![
             RuleAttribute::Table(TABLE.to_owned()),
-            RuleAttribute::Chain(CHAIN.to_owned()),
+            RuleAttribute::Chain(chain.to_owned()),
             RuleAttribute::Expressions(expressions.into_iter().map(Into::into).collect()),
         ],
     };
