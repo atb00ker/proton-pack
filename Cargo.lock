@@ -2063,6 +2063,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "url",
  "utoipa",
  "utoipa-axum",
 ]
@@ -2125,6 +2126,7 @@ dependencies = [
  "data-encoding",
  "getrandom 0.4.4",
  "hmac",
+ "httpdate",
  "num-bigint",
  "num-traits",
  "pgp",

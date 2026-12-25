@@ -17,6 +17,8 @@ pub enum ProtonError {
     /// The access token is no longer valid.
     #[error("proton.api.unauthorized")]
     Unauthorized,
+    #[error("proton.api.rate-limited")]
+    RateLimited { retry_after_seconds: Option<u64> },
     #[error("proton.http.failed")]
     Http(#[source] reqwest::Error),
     #[error("proton.session.file.failed")]
@@ -38,7 +40,7 @@ impl ProtonError {
     /// or a rate limit.
     pub fn is_temporary(&self) -> bool {
         match self {
-            Self::Http(_) => true,
+            Self::Http(_) | Self::RateLimited { .. } => true,
             Self::Api { status, .. } => *status == 429 || *status >= 500,
             _ => false,
         }
@@ -69,6 +71,7 @@ impl ProtonError {
             Self::Srp(reason) => format!("The Proton sign-in exchange failed: {reason}."),
             Self::Unauthorized => "Proton no longer accepts the stored session.".to_owned(),
             Self::Http(_) => "Proton could not be reached.".to_owned(),
+            Self::RateLimited { .. } => "Proton asked the broker to retry later.".to_owned(),
             Self::File(_) | Self::Json(_) => {
                 "The stored session could not be read or written.".to_owned()
             }
@@ -80,11 +83,18 @@ impl ProtonError {
 impl From<ProtonError> for DomainError {
     fn from(error: ProtonError) -> Self {
         match &error {
-            ProtonError::Api { status, .. } if *status == 429 || *status >= 500 => {
-                DomainError::business_rule(
-                    "Proton is temporarily unavailable.",
-                    "PROTON_UNREACHABLE",
-                )
+            ProtonError::Api { status, .. } if *status >= 500 => DomainError::business_rule(
+                "Proton is temporarily unavailable.",
+                "PROTON_UNREACHABLE",
+            ),
+            ProtonError::RateLimited {
+                retry_after_seconds,
+            } => {
+                let error = DomainError::business_rule(error.explain(), "PROTON_UNREACHABLE");
+                match retry_after_seconds {
+                    Some(seconds) => error.with_context("retryAfterSeconds", *seconds),
+                    None => error,
+                }
             }
             ProtonError::Api { .. } | ProtonError::Srp(_) => {
                 DomainError::business_rule(error.explain(), "PROTON_REFUSED")

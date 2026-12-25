@@ -43,8 +43,8 @@ Print the router's public key, register it on the broker with the administrator 
 
 ```bash
 ssh root@router proton-pack key
-curl --fail -X POST http://192.168.1.2:3000/v1/clients \
-  -H "Authorization: Bearer $(sudo cat /etc/proton-pack/admin-token)" \
+{ printf 'Authorization: Bearer '; sudo cat /etc/proton-pack/admin-token; } |
+  curl --fail -X POST http://192.168.1.2:3000/v1/clients -H @- \
   -H 'Content-Type: application/json' \
   -d '{"name":"router","publicKey":"<key from the router>"}'
 ```

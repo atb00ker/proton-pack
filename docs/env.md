@@ -22,9 +22,9 @@ Unknown `PROTONPACK_*` or `PROTON_*` settings also stop startup. Docker and Kube
 | --- | --- | --- | --- |
 | `PROTONPACK_SERVER` | No | `true` | Serve the router API (`/v1/clients`, `/v1/peer`, `/v1/countries`, `/v1/status`) |
 | `STATE_DIR` | No | `/var/lib/proton-pack` | Writable directory for `session.json` and `clients.json` (mode `0600`); a volume in containers |
-| `PROTONPACK_ADMIN_TOKEN_FILE` | Yes | none | File holding the administrator token that registers and removes clients |
+| `PROTONPACK_ADMIN_TOKEN_FILE` | Yes | none | File holding the administrator token of at least 32 characters that registers and removes clients |
 | `REFRESH_MINUTES` | No | `15` | How often the server list is reloaded and certificates that expire within 30 days are renewed |
-| `PROTON_API_URL` | No | `https://vpn-api.proton.me` | Proton API base URL |
+| `PROTON_API_URL` | No | `https://vpn-api.proton.me` | Proton API base URL. Staging and production require HTTPS except at a literal loopback address |
 | `PROTON_APP_VERSION` | No | `linux-vpn-gui@6.3.0+x86-64` | `x-pm-appversion` sent to Proton |
 | `PROTON_USER_AGENT` | No | `ProtonVPN/6.3.0 (Linux; ubuntu/26.04)` | `User-Agent` sent to Proton |
 | `PROTON_USERNAME` | No | none | Account name for signing in again without a person |
@@ -38,9 +38,11 @@ Unknown `PROTONPACK_*` or `PROTON_*` settings also stop startup. Docker and Kube
 | `PROTONPACK_TUNNEL` | No | `false` | Run the container's own WireGuard tunnel; containers that join its network go out through Proton |
 | `PROTONPACK_COUNTRY` | No | none | Two-letter country code at startup; the best server anywhere when unset. `PUT /v1/tunnel` changes it until the next restart |
 | `PROTONPACK_LOCAL_NETWORKS` | No | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | IPv4 networks that keep reaching the container directly, so the LAN can still call the published API; everything else goes through the tunnel |
+| `PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS` | No | `false` | Explicitly allow nonlocal prefixes in `PROTONPACK_LOCAL_NETWORKS`. Traffic to those prefixes goes directly outside the tunnel |
 
 Turning both `PROTONPACK_SERVER` and `PROTONPACK_TUNNEL` off stops the process with `api.config.nothing-to-run`. The Proton session runs whenever either is on. The tunnel keeps its key pair in `tunnel.json` in `STATE_DIR` (mode `0600`).
 Use `true` or `false` for `PROTONPACK_TUNNEL` when setting it explicitly. Set `PROTONPACK_COUNTRY` and `PROTONPACK_LOCAL_NETWORKS` only when the tunnel is enabled. The startup log reports both modes, and `server health` prints the configured tunnel mode before checking readiness.
+By default, each local network must fit within an RFC 1918 private range, IPv4 link-local space, or `100.64.0.0/10`. With the public-network override, specify only the prefixes you intend to route directly. A `/0` exception is always refused.
 
 ## Proton Sign-In
 

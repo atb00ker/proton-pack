@@ -1,13 +1,14 @@
 //! Serializes the two runtime callers that can change the container's tunnel.
 
 use proton_pack_core::{DomainResult, TunnelService, TunnelStatus};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::helpers::tasks::now;
 
 pub struct TunnelController {
     service: TunnelService,
     change: Mutex<()>,
+    country_changed: Notify,
 }
 
 impl TunnelController {
@@ -15,6 +16,7 @@ impl TunnelController {
         Self {
             service,
             change: Mutex::new(()),
+            country_changed: Notify::new(),
         }
     }
 
@@ -25,7 +27,13 @@ impl TunnelController {
 
     pub async fn set_country(&self, country: Option<&str>) -> DomainResult<TunnelStatus> {
         let _change = self.change.lock().await;
-        self.service.set_country(country, now()).await
+        let status = self.service.set_country(country, now()).await?;
+        self.country_changed.notify_one();
+        Ok(status)
+    }
+
+    pub async fn country_changed(&self) {
+        self.country_changed.notified().await;
     }
 
     pub async fn renew_connected(&self) -> DomainResult<()> {

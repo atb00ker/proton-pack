@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use proton_pack_core::{Environment, LogLevel};
 use proton_pack_wireguard::Network;
+use url::{Host, Url};
 
 use crate::config::{Env, EnvError, EnvParser};
 
@@ -27,12 +28,14 @@ pub struct TunnelConfig {
 
 /// Private networks: the LAN that reaches the published API, and Docker's own networks.
 const LOCAL_NETWORKS: &str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+const LOCAL_RANGES: &str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10";
 
 const PROTON_SETTINGS: &[&str] = &[
     "PROTONPACK_SERVER",
     "PROTONPACK_TUNNEL",
     "PROTONPACK_COUNTRY",
     "PROTONPACK_LOCAL_NETWORKS",
+    "PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS",
     "PROTONPACK_ADMIN_TOKEN_FILE",
     "PROTON_API_URL",
     "PROTON_APP_VERSION",
@@ -96,6 +99,9 @@ impl AppConfig {
         if refresh_minutes == 0 {
             parser.reject("REFRESH_MINUTES");
         }
+        if !valid_proton_url(&proton_api_url, environment) {
+            parser.reject("PROTON_API_URL");
+        }
         let enabled = server || tunnel.is_some();
         if enabled && admin_token_file.is_none() {
             parser.reject("PROTONPACK_ADMIN_TOKEN_FILE");
@@ -149,6 +155,24 @@ impl AppConfig {
     }
 }
 
+fn valid_proton_url(value: &str, environment: Environment) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            matches!(environment, Environment::Local | Environment::Development)
+                || matches!(host, Host::Ipv4(ip) if ip.is_loopback())
+                || matches!(host, Host::Ipv6(ip) if ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
 /// Docker and Kubernetes inject service discovery variables for a service named protonpack.
 fn service_link(name: &str) -> bool {
     if matches!(
@@ -188,13 +212,18 @@ fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
         parser.reject("PROTONPACK_TUNNEL");
     }
     if !enabled {
-        for name in ["PROTONPACK_COUNTRY", "PROTONPACK_LOCAL_NETWORKS"] {
+        for name in [
+            "PROTONPACK_COUNTRY",
+            "PROTONPACK_LOCAL_NETWORKS",
+            "PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS",
+        ] {
             if env.contains(name) {
                 parser.reject(name);
             }
         }
         return None;
     }
+    let allow_public = parser.parse_or("PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS", false);
     let country = parser.optional("PROTONPACK_COUNTRY");
     let networks = parser
         .optional("PROTONPACK_LOCAL_NETWORKS")
@@ -215,10 +244,26 @@ fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
         parser.reject("PROTONPACK_LOCAL_NETWORKS");
         return None;
     };
+    if local_networks.iter().any(|network| network.prefix == 0)
+        || (!allow_public && !local_networks.iter().all(is_local_network))
+    {
+        parser.reject("PROTONPACK_LOCAL_NETWORKS");
+    }
     Some(TunnelConfig {
         country,
         local_networks,
     })
+}
+
+fn is_local_network(network: &Network) -> bool {
+    LOCAL_RANGES
+        .split(',')
+        .filter_map(Network::parse)
+        .any(|range| {
+            let mask = u32::MAX << (32 - u32::from(range.prefix));
+            network.prefix >= range.prefix
+                && u32::from(network.address) & mask == u32::from(range.address)
+        })
 }
 
 /// All three of `PROTON_USERNAME`, `PROTON_PASSWORD_FILE` and `PROTON_TOTP_SECRET_FILE`, or none.
@@ -305,6 +350,60 @@ mod tests {
             tunnel.local_networks,
             [Network::parse("192.168.1.0/24").expect("network")]
         );
+    }
+
+    #[test]
+    fn local_exceptions_must_fit_within_local_ranges_by_default() {
+        let config = AppConfig::parse(&env(&[
+            ("PROTONPACK_TUNNEL", "true"),
+            (
+                "PROTONPACK_LOCAL_NETWORKS",
+                "192.168.0.0/16,169.254.1.0/24,100.64.1.0/24",
+            ),
+        ]))
+        .expect("local exceptions");
+        assert_eq!(config.tunnel.expect("enabled").local_networks.len(), 3);
+
+        for local in ["0.0.0.0/1,128.0.0.0/1", "100.64.0.0/9", "192.0.2.0/24"] {
+            let error = AppConfig::parse(&env(&[
+                ("PROTONPACK_TUNNEL", "true"),
+                ("PROTONPACK_LOCAL_NETWORKS", local),
+            ]))
+            .expect_err("nonlocal exception");
+            assert_eq!(error.fields, ["PROTONPACK_LOCAL_NETWORKS"]);
+        }
+        let public = AppConfig::parse(&env(&[
+            ("PROTONPACK_TUNNEL", "true"),
+            ("PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS", "true"),
+            ("PROTONPACK_LOCAL_NETWORKS", "192.0.2.0/24"),
+        ]));
+        assert!(public.is_ok());
+    }
+
+    #[test]
+    fn requires_tls_outside_loopback_in_staging_and_production() {
+        for environment in ["staging", "production"] {
+            let error = AppConfig::parse(&env(&[
+                ("ENVIRONMENT", environment),
+                ("PROTON_API_URL", "http://vpn-api.example"),
+            ]))
+            .expect_err("plain HTTP");
+            assert_eq!(error.fields, ["PROTON_API_URL"]);
+            for url in [
+                "https://vpn-api.example",
+                "http://127.0.0.1:8080",
+                "http://[::1]:8080",
+            ] {
+                assert!(
+                    AppConfig::parse(&env(&[
+                        ("ENVIRONMENT", environment),
+                        ("PROTON_API_URL", url)
+                    ]))
+                    .is_ok()
+                );
+            }
+        }
+        assert!(AppConfig::parse(&env(&[("PROTON_API_URL", "http://vpn-api.example")])).is_ok());
     }
 
     #[test]

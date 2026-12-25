@@ -21,6 +21,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch
 COPY --from=build --chmod=0555 /server /server
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+# Keep the parent path traversable by the root tunnel process without DAC_OVERRIDE.
+COPY --from=build --chmod=0755 /state /var/lib
 # Owned by the runtime user so a new named volume mounted here starts writable.
 COPY --from=build --chown=10001:10001 --chmod=0700 /state /var/lib/proton-pack
 
