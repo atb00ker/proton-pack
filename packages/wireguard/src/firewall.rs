@@ -54,14 +54,16 @@ pub fn apply(
             ChainAttribute::Policy(DROP),
         ],
     };
+    let mut tunnel = vec![meta(MetaKey::Nfproto), equals(&[IPV4])];
+    tunnel.extend(outgoing_interface(interface)?);
     let mut operations = vec![
         (
             NfTablesMessage::NewTable(table.clone()),
             NLM_F_CREATE | NLM_F_EXCL,
         ),
         (NfTablesMessage::NewChain(chain), NLM_F_CREATE | NLM_F_EXCL),
-        allow_interface("lo")?,
-        allow_interface(interface)?,
+        allow(outgoing_interface("lo")?.into()),
+        allow(tunnel),
     ];
     operations.extend(local_networks.iter().map(|network| allow_network(*network)));
     if let Some((mark, endpoint)) = wireguard {
@@ -77,7 +79,7 @@ pub fn apply(
     }
 }
 
-fn allow_interface(name: &str) -> io::Result<(NfTablesMessage, u16)> {
+fn outgoing_interface(name: &str) -> io::Result<[Expressions; 2]> {
     let mut padded = [0; 16]; // Linux IFNAMSIZ, including the terminating NUL.
     if name.len() >= padded.len() {
         return Err(io::Error::new(
@@ -86,7 +88,7 @@ fn allow_interface(name: &str) -> io::Result<(NfTablesMessage, u16)> {
         ));
     }
     padded[..name.len()].copy_from_slice(name.as_bytes());
-    Ok(allow(vec![meta(MetaKey::Oifname), equals(&padded)]))
+    Ok([meta(MetaKey::Oifname), equals(&padded)])
 }
 
 fn allow_network(network: Network) -> (NfTablesMessage, u16) {
