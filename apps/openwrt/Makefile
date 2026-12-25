@@ -16,7 +16,7 @@ define Package/proton-pack
   CATEGORY:=Network
   SUBMENU:=VPN
   TITLE:=Proton VPN servers from a Proton Pack broker
-  DEPENDS:=+kmod-wireguard +wireguard-tools +jsonfilter +uclient-fetch
+  DEPENDS:=+kmod-wireguard +wireguard-tools +jsonfilter +uclient-fetch +ip-full +firewall4
   PKGARCH:=all
 endef
 
@@ -34,11 +34,12 @@ define Build/Compile
 endef
 
 define Package/proton-pack/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults $(1)/etc/hotplug.d/iface
 	$(INSTALL_BIN) ./files/proton-pack $(1)/usr/sbin/proton-pack
 	$(INSTALL_CONF) ./files/proton-pack.config $(1)/etc/config/proton-pack
 	$(INSTALL_BIN) ./files/proton-pack.init $(1)/etc/init.d/proton-pack
 	$(INSTALL_BIN) ./files/proton-pack.defaults $(1)/etc/uci-defaults/90-proton-pack
+	$(INSTALL_BIN) ./files/proton-pack.iface $(1)/etc/hotplug.d/iface/99-proton-pack
 endef
 
 $(eval $(call BuildPackage,proton-pack))

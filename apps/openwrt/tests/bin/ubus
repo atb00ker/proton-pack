@@ -1,0 +1,9 @@
+#!/bin/sh
+case "$2:$3" in
+	network.interface:dump) cat "$FAKE/interfaces.json" ;;
+	network.interface.*:status)
+		name=${2#network.interface.}
+		jq -c --arg name "$name" '.interface[] | select(.interface == $name)' "$FAKE/interfaces.json"
+		;;
+	*) exit 1 ;;
+esac
