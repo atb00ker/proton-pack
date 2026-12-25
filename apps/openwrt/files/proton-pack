@@ -117,7 +117,7 @@ edit_config() (
 		fi
 	done
 	if [ "$update" = update_routing ] && { [ "$changed" = 1 ] || [ "${1:-}" = retry ]; }; then
-		service network reload && service firewall reload
+		service network reload && reload_firewall
 	fi
 )
 
@@ -326,6 +326,35 @@ guarded_devices() {
 		sed -n 's/^[[:space:]]*iifname "\([a-zA-Z0-9_.:-][a-zA-Z0-9_.:-]*\)" oifname != .* drop$/\1/p'
 }
 
+write_fw4_include() (
+	path="$RUN_DIR/$1"
+	shift
+	temp=$(mktemp "$RUN_DIR/include.XXXXXXXX") || return 1
+	trap 'rm -f -- "$temp"' EXIT
+	printf '%s\n' "$@" > "$temp" || return 1
+	if ! cmp -s "$temp" "$path"; then
+		touch "$RUN_DIR/firewall-reload-needed" && mv -f "$temp" "$path"
+	fi
+)
+
+stage_fw4_includes() {
+	# All three hooks read the same table-scoped device definitions.
+	write_fw4_include fw4-devices.nft \
+		"define protonpack_source = \"$1\"" \
+		"define protonpack_tunnel = \"$2\"" \
+		"define protonpack_dns = $DNS" &&
+		write_fw4_include fw4-forward.nft \
+			"iifname \$protonpack_source oifname \$protonpack_tunnel ct state { new, established, related } accept" &&
+		write_fw4_include fw4-dns4.nft \
+			"iifname \$protonpack_source meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 dnat ip to \$protonpack_dns" &&
+		write_fw4_include fw4-dns6.nft \
+			"iifname \$protonpack_source meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 reject with icmpv6 type admin-prohibited"
+}
+
+reload_firewall() {
+	service firewall reload && rm -f "$RUN_DIR/firewall-reload-needed"
+}
+
 routing_lock() {
 	mkdir -p "$RUN_DIR" || return 1
 	exec 8<"$RUN_DIR" || return 1
@@ -358,8 +387,14 @@ refresh_policy() (
 		local_routes 6 "$device"
 	done > "$desired_routes"
 	install_local_routes "$ingress" "$desired_routes" || return 1
-	if [ "${1:-}" = finalize ] && [ "$guarded" != "$ingress" ]; then
-		install_guard "$ingress" "$tunnel" "$devices" || return 1
+	stage_fw4_includes "$ingress" "$tunnel" || return 1
+	if [ "${1:-}" = finalize ]; then
+		if [ -f "$RUN_DIR/firewall-reload-needed" ]; then
+			reload_firewall || return 1
+		fi
+		if [ "$guarded" != "$ingress" ]; then
+			install_guard "$ingress" "$tunnel" "$devices" || return 1
+		fi
 	fi
 )
 
@@ -380,6 +415,8 @@ stop_routing() {
 	if nft list table inet proton_pack_router >/dev/null 2>&1; then
 		nft delete table inet proton_pack_router || return 1
 	fi
+	rm -f "$RUN_DIR/fw4-devices.nft" "$RUN_DIR/fw4-forward.nft" "$RUN_DIR/fw4-dns4.nft" \
+		"$RUN_DIR/fw4-dns6.nft" "$RUN_DIR/firewall-reload-needed"
 }
 
 # The firewall zone that holds network <name>.
@@ -402,6 +439,16 @@ put() {
 	for option in "$@"; do private_uci set "$section.$option" || return 1; done
 }
 
+put_fw4_include() (
+	section=$1 path=$2 position=$3
+	shift 3
+	# Older installs use these section names for zone-wide rules.
+	if [ "$(private_uci get "$section")" != include ]; then
+		private_uci delete "$section" || true
+	fi
+	put "$section" include type=nftables "path=$RUN_DIR/$path" "position=$position" "$@"
+)
+
 # Sends everything that comes in on the source network into the tunnel's own table: other local
 # networks stay reachable, a blackhole takes over while the tunnel is down, and IPv6, which Proton
 # does not carry, is refused instead of leaving through the WAN.
@@ -411,7 +458,7 @@ route_source() {
 		say "There is no network '$source' in /etc/config/network; check proton-pack.main.source."
 		return 1
 	}
-	zone=$(zone_of "$source") || {
+	zone_of "$source" >/dev/null || {
 		say "The network '$source' is in no firewall zone; add it to one first."
 		return 1
 	}
@@ -423,24 +470,24 @@ route_source() {
 	put network.protonpack_blackhole route interface=loopback target=0.0.0.0/0 "table=$TABLE" \
 		type=blackhole metric=1000 &&
 	put network.protonpack_refuse6 rule6 "in=$source" action=unreachable "priority=$((RULES + 1))" &&
-	put firewall.protonpack_forward forwarding "src=$zone" "dest=$(iface)" || return 1
+	put_fw4_include firewall.protonpack_devices fw4-devices.nft table-prepend &&
+	put_fw4_include firewall.protonpack_forward fw4-forward.nft chain-prepend chain=forward || return 1
 	if [ "$(setting dns)" = 0 ]; then
 		private_uci delete network.protonpack_dns_route || true
 		private_uci delete firewall.protonpack_dns || true
 		private_uci delete firewall.protonpack_dns6 || true
 	else
 		put network.protonpack_dns_route rule "in=$source" "dest=$DNS/32" "lookup=$TABLE" "priority=$((RULES - 1))" &&
-		put firewall.protonpack_dns redirect "src=$zone" "dest=$(iface)" family=ipv4 'proto=tcp udp' \
-			src_dport=53 "dest_ip=$DNS" dest_port=53 target=DNAT reflection=0 &&
-		put firewall.protonpack_dns6 rule "src=$zone" family=ipv6 'proto=tcp udp' dest_port=53 \
-			target=REJECT || return 1
+		put_fw4_include firewall.protonpack_dns fw4-dns4.nft chain-prepend chain=dstnat &&
+		put_fw4_include firewall.protonpack_dns6 fw4-dns6.nft chain-prepend chain=input || return 1
 	fi
 	return 0
 }
 
 unroute_source() {
 	for section in network.protonpack_local network.protonpack_tunnel network.protonpack_blackhole \
-		network.protonpack_local6 network.protonpack_refuse6 network.protonpack_dns_route firewall.protonpack_forward \
+		network.protonpack_local6 network.protonpack_refuse6 network.protonpack_dns_route firewall.protonpack_devices \
+		firewall.protonpack_forward \
 		firewall.protonpack_dns firewall.protonpack_dns6; do
 		private_uci delete "$section" || true
 	done
