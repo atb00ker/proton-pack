@@ -105,7 +105,7 @@ The settings the tunnel needs, and why.
 | `condition: service_healthy` | The health check (`/server health`, built into the image) passes only while handshakes are fresh, so joined containers start once traffic flows through Proton |
 | `cap_drop: [NET_RAW]` | Apply this to each joined container to prevent raw Ethernet frames from bypassing the namespace's IP output firewall |
 
-The host needs WireGuard (Linux 5.6 and later include it) and inet nftables support. The interface is `proton0` with the address `10.2.0.2/32`. The output firewall admits the tunnel interface, loopback, and the networks in `PROTONPACK_LOCAL_NETWORKS`, which keep the published API reachable from the LAN. WireGuard's marked UDP packets are admitted only for the current peer address and port.
+The host needs WireGuard (Linux 5.6 and later include it) and inet nftables support. The interface is `proton0` with the address `10.2.0.2/32`. The output firewall admits IPv4 through the tunnel interface and the networks in `PROTONPACK_LOCAL_NETWORKS`, which keep the published API reachable from the LAN. IPv6 is available only on loopback. WireGuard's marked UDP packets are admitted only for the current peer address and port.
 
 Run `docker exec -it protonvpn /server login` once, as for the router API. The tunnel connects within 15 seconds of a valid session and moves to another server in the same country when handshakes stop for three minutes. The firewall is installed before configuring the first peer. It remains in the network namespace during peer changes and when the broker process exits. Until the broker can choose its first peer, traffic of the container itself goes out directly. Use the health check to delay starting joined containers until the tunnel is up.
 
