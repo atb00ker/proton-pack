@@ -1,0 +1,17 @@
+#!/bin/sh
+case "$*" in
+	'-j -4 route show table all default' | '-j -6 route show table all default')
+		printf '[{"nexthops":[{"dev":"remote"}]}]\n'
+		;;
+	'-j -4 route show table main dev br-lan')
+		printf '[{"dst":"203.0.113.0/24","protocol":"kernel"},{"dst":"198.51.100.0/24","protocol":"static","gateway":"203.0.113.2","metric":10},{"dst":"default","protocol":"static"}]\n'
+		;;
+	'-j -6 route show table main dev br-lan')
+		printf '[{"dst":"2001:db8:20::/64","protocol":"static"},{"dst":"fe80::/64","protocol":"kernel"}]\n'
+		;;
+	'-j -4 route show table main dev '* | '-j -6 route show table main dev '*)
+		# A nonlocal device must not be used, even if it reports an on-link route.
+		printf '[{"dst":"10.2.0.0/24","protocol":"kernel"}]\n'
+		;;
+	*) echo "ip $*" >>"$FAKE/log" ;;
+esac

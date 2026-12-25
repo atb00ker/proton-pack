@@ -1,0 +1,8 @@
+#!/bin/sh
+case "$*" in
+	'list table inet proton_pack_router') [ -f "$FAKE/guard" ] ;;
+	'list flowtable inet fw4 ft') [ -f "$FAKE/flowtable" ] ;;
+	'-f -') cat >"$FAKE/guard" ;;
+	'delete table inet proton_pack_router') rm -f "$FAKE/guard" ;;
+	*) exit 1 ;;
+esac

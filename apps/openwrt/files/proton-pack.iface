@@ -1,0 +1,9 @@
+#!/bin/sh
+
+# Firewall4 handles its own interface events first. Refresh runtime policy without
+# reloading netifd or restarting the watcher.
+case "${ACTION:-}" in
+	ifup | ifupdate | ifdown)
+		/usr/sbin/proton-pack refresh-routing
+		;;
+esac

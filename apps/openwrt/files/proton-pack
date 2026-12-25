@@ -12,8 +12,11 @@ INTERVAL=60   # seconds between checks in `watch`
 PEER=protonpack_server
 TABLE=1000   # the routing table of the tunnel's interface (proton-pack.defaults)
 RULES=5300    # after tailscaled's rules (5210 to 5270), before the main table (32766)
+LOCAL_TABLE=1001
+ROUTE_PROTOCOL=99
 DNS=10.2.0.1  # Proton's resolver, inside the tunnel
 CONFIG_DIR=${PROTONPACK_UCI_CONFIG_DIR:-/etc/config}
+RUN_DIR=${PROTONPACK_RUN_DIR:-/var/run/proton-pack}
 
 setting() { uci -q get "proton-pack.main.$1"; }
 remember() { uci -q -P /var/state set "proton-pack.main.$1=$2"; }
@@ -157,6 +160,200 @@ source_network() {
 	echo "${name:-lan}"
 }
 
+valid_device() {
+	case "$1" in '' | *[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+	[ "${#1}" -le 15 ]
+}
+
+# Report the device that owns L3 traffic, for example br-lan instead of a bridge port.
+source_device() (
+	name=$1
+	if [ "$(uci -q get "network.$name")" != interface ]; then
+		say "There is no network '$name' in /etc/config/network; check proton-pack.main.source."
+		return 1
+	fi
+	status=$(ubus call "network.interface.$name" status) || return 1
+	device=$(field "$status" '@.l3_device')
+	if ! valid_device "$device"; then
+		say "The network '$name' has no active routing device."
+		return 1
+	fi
+	printf '%s\n' "$device"
+)
+
+# Only local network devices contribute bypass routes. Automatic discovery uses static
+# netifd interfaces without an upstream default. An explicit local network can also
+# provide routes, but an active default-route device is never a local shortcut.
+local_devices() (
+	source_device=$1
+	tunnel_device=$2
+	explicit=$(setting local_network)
+	ipv4_defaults=$(ip -j -4 route show table all default) || return 1
+	ipv6_defaults=$(ip -j -6 route show table all default) || return 1
+	default_devices=$(
+		for defaults in "$ipv4_defaults" "$ipv6_defaults"; do
+			field "$defaults" '@[*].dev'
+			field "$defaults" '@[*].nexthops[*].dev'
+		done | tr '\n' ' '
+	)
+	interfaces=$(ubus call network.interface dump) || return 1
+	printf '%s\n' "$interfaces" | jsonfilter -e '@.interface[*]' |
+		while IFS= read -r status; do
+			name=$(field "$status" '@.interface')
+			device=$(field "$status" '@.l3_device')
+			valid_device "$device" && [ -n "$name" ] || continue
+			case "$device" in lo | "$source_device" | "$tunnel_device") continue ;; esac
+			case " $default_devices " in *" $device "*) continue ;; esac
+			[ "$(fw4 -q network "$name" 2>/dev/null)" != wan ] || continue
+			[ -z "$(field "$status" '@.route[@.mask=0].target')" ] || continue
+			case " $explicit " in
+				*" $name "*) ;;
+				*) [ "$(field "$status" '@.proto')" = static ] || continue ;;
+			esac
+			printf '%s\n' "$device"
+		done | sort -u
+)
+
+local_routes() (
+	family=$1
+	device=$2
+	ip -j "-$family" route show table main dev "$device" | jsonfilter -e '@[*]' |
+		while IFS= read -r route; do
+			case "$(field "$route" '@.protocol')" in kernel | static) ;; *) continue ;; esac
+			case "$(field "$route" '@.type')" in '' | unicast) ;; *) continue ;; esac
+			prefix=$(field "$route" '@.dst')
+			case "$prefix" in
+				'' | default | */0 | *[!0-9a-fA-F:./]* | fe[89ab]* | ff*) continue ;;
+			esac
+			gateway=$(field "$route" '@.gateway')
+			metric=$(field "$route" '@.metric')
+			printf '%s %s %s %s %s\n' "$family" "$device" "$prefix" "${gateway:--}" "${metric:-0}"
+		done
+)
+
+clear_local_routes() (
+	if [ -f "$RUN_DIR/local-rules" ]; then
+		while read -r family device prefix; do
+			ip "-$family" rule del pref "$RULES" iif "$device" to "$prefix" lookup "$LOCAL_TABLE" \
+				protocol "$ROUTE_PROTOCOL" 2>/dev/null || true
+		done < "$RUN_DIR/local-rules"
+		: > "$RUN_DIR/local-rules" || return 1
+	fi
+	for family in 4 6; do
+		# An unused table can be absent, rather than present and empty.
+		routes=$(ip "-$family" route show table "$LOCAL_TABLE" proto "$ROUTE_PROTOCOL" 2>/dev/null) || continue
+		[ -z "$routes" ] || ip "-$family" route flush table "$LOCAL_TABLE" proto "$ROUTE_PROTOCOL" || return 1
+	done
+	: > "$RUN_DIR/local-routes"
+)
+
+local_route() (
+	action=$1 family=$2 device=$3 prefix=$4 gateway=$5 metric=$6
+	set -- "$prefix" dev "$device" table "$LOCAL_TABLE" proto "$ROUTE_PROTOCOL" metric "$metric"
+	[ "$gateway" = - ] || set -- "$@" via "$gateway"
+	ip "-$family" route "$action" "$@"
+)
+
+install_local_routes() (
+	ingress=$1
+	desired_routes=$2
+	old_routes="$RUN_DIR/local-routes"
+	old_rules="$RUN_DIR/local-rules"
+	desired_rules=$(mktemp "$RUN_DIR/rules.XXXXXXXX") || return 1
+	trap 'rm -f -- "$desired_rules"' EXIT
+	touch "$old_routes" "$old_rules" || return 1
+	while read -r family device prefix gateway metric; do
+		local_route replace "$family" "$device" "$prefix" "$gateway" "$metric" || return 1
+		route="$family $device $prefix $gateway $metric"
+		grep -Fxq "$route" "$old_routes" || printf '%s\n' "$route" >> "$old_routes" || return 1
+		rule="$family $ingress $prefix"
+		grep -Fxq "$rule" "$desired_rules" || printf '%s\n' "$rule" >> "$desired_rules" || return 1
+		if ! grep -Fxq "$rule" "$old_rules"; then
+			ip "-$family" rule add pref "$RULES" iif "$ingress" to "$prefix" lookup "$LOCAL_TABLE" \
+				protocol "$ROUTE_PROTOCOL" || return 1
+			printf '%s\n' "$rule" >> "$old_rules" || return 1
+		fi
+	done < "$desired_routes"
+	# Install the new local paths before retiring stale ones. A refresh should
+	# never send an otherwise unchanged local destination to the tunnel.
+	while read -r family device prefix; do
+		if ! grep -Fxq "$family $device $prefix" "$desired_rules"; then
+			ip "-$family" rule del pref "$RULES" iif "$device" to "$prefix" lookup "$LOCAL_TABLE" \
+				protocol "$ROUTE_PROTOCOL" 2>/dev/null || true
+		fi
+	done < "$old_rules"
+	while read -r family device prefix gateway metric; do
+		if ! grep -Fxq "$family $device $prefix $gateway $metric" "$desired_routes"; then
+			local_route del "$family" "$device" "$prefix" "$gateway" "$metric" 2>/dev/null || true
+		fi
+	done < "$old_routes"
+	mv -f "$desired_rules" "$old_rules" && mv -f "$desired_routes" "$old_routes"
+)
+
+# A separate early chain drops before Firewall4's established-connection accept.
+# The replacement is one kernel transaction; fw4 reload does not remove this table.
+install_guard() (
+	ingress=$1
+	tunnel=$2
+	devices=$3
+	{
+		if nft list table inet proton_pack_router >/dev/null 2>&1; then
+			echo 'delete table inet proton_pack_router'
+		fi
+		cat <<'RULES'
+add table inet proton_pack_router
+add chain inet proton_pack_router forward { type filter hook forward priority -10; policy accept; }
+RULES
+		printf 'add rule inet proton_pack_router forward iifname "%s" oifname != { "%s", "tailscale0"' "$ingress" "$tunnel"
+		for device in $devices; do
+			[ "$device" = tailscale0 ] || printf ', "%s"' "$device"
+		done
+		printf ' } counter drop\n'
+	} | nft -f -
+)
+
+refresh_routing() (
+	[ "$(setting enabled)" = 1 ] || return 0
+	mkdir -p "$RUN_DIR" || return 1
+	exec 8<"$RUN_DIR" || return 1
+	flock -x 8 || return 1
+	[ "$(setting enabled)" = 1 ] || return 0
+	source=$(source_network)
+	ingress=$(source_device "$source") || return 1
+	if [ -z "$(fw4 -q network "$source" 2>/dev/null)" ]; then
+		say "The network '$source' is in no firewall zone; add it to one first."
+		return 1
+	fi
+	tunnel=$(iface)
+	valid_device "$tunnel" && [ "$ingress" != "$tunnel" ] || return 1
+	if [ "$(uci -q get 'firewall.@defaults[0].flow_offloading')" = 1 ] ||
+		[ "$(uci -q get 'firewall.@defaults[0].flow_offloading_hw')" = 1 ] ||
+		nft list flowtable inet fw4 ft >/dev/null 2>&1; then
+		say "Disable firewall flow offloading before enabling Proton Pack routing."
+		return 1
+	fi
+	devices=$(local_devices "$ingress" "$tunnel") || return 1
+	install_guard "$ingress" "$tunnel" "$devices" || return 1
+	desired_routes=$(mktemp "$RUN_DIR/routes.XXXXXXXX") || return 1
+	trap 'rm -f -- "$desired_routes"' EXIT
+	for device in $devices; do
+		local_routes 4 "$device"
+		local_routes 6 "$device"
+	done > "$desired_routes"
+	install_local_routes "$ingress" "$desired_routes"
+)
+
+stop_routing() (
+	[ -d "$RUN_DIR" ] || return 0
+	exec 8<"$RUN_DIR" || return 1
+	flock -x 8 || return 1
+	[ "$(setting enabled)" != 1 ] || return 0
+	clear_local_routes || return 1
+	if nft list table inet proton_pack_router >/dev/null 2>&1; then
+		nft delete table inet proton_pack_router || return 1
+	fi
+)
+
 # The firewall zone that holds network <name>.
 zone_of() {
 	index=0
@@ -190,17 +387,21 @@ route_source() {
 		say "The network '$source' is in no firewall zone; add it to one first."
 		return 1
 	}
-	put network.protonpack_local rule "in=$source" lookup=main suppress_prefixlength=0 "priority=$RULES" &&
+	# Remove the old broad main-table shortcuts when upgrading.
+	private_uci delete network.protonpack_local || true
+	private_uci delete network.protonpack_local6 || true
+	private_uci set "network.$(iface).nohostroute=1" &&
 	put network.protonpack_tunnel rule "in=$source" "lookup=$TABLE" "priority=$((RULES + 1))" &&
 	put network.protonpack_blackhole route interface=loopback target=0.0.0.0/0 "table=$TABLE" \
 		type=blackhole metric=1000 &&
-	put network.protonpack_local6 rule6 "in=$source" lookup=main suppress_prefixlength=0 "priority=$RULES" &&
 	put network.protonpack_refuse6 rule6 "in=$source" action=unreachable "priority=$((RULES + 1))" &&
 	put firewall.protonpack_forward forwarding "src=$zone" "dest=$(iface)" || return 1
 	if [ "$(setting dns)" = 0 ]; then
+		private_uci delete network.protonpack_dns_route || true
 		private_uci delete firewall.protonpack_dns || true
 		private_uci delete firewall.protonpack_dns6 || true
 	else
+		put network.protonpack_dns_route rule "in=$source" "dest=$DNS/32" "lookup=$TABLE" "priority=$((RULES - 1))" &&
 		put firewall.protonpack_dns redirect "src=$zone" "dest=$(iface)" family=ipv4 'proto=tcp udp' \
 			src_dport=53 "dest_ip=$DNS" dest_port=53 target=DNAT reflection=0 &&
 		put firewall.protonpack_dns6 rule "src=$zone" family=ipv6 'proto=tcp udp' dest_port=53 \
@@ -211,7 +412,7 @@ route_source() {
 
 unroute_source() {
 	for section in network.protonpack_local network.protonpack_tunnel network.protonpack_blackhole \
-		network.protonpack_local6 network.protonpack_refuse6 firewall.protonpack_forward \
+		network.protonpack_local6 network.protonpack_refuse6 network.protonpack_dns_route firewall.protonpack_forward \
 		firewall.protonpack_dns firewall.protonpack_dns6; do
 		private_uci delete "$section" || true
 	done
@@ -228,7 +429,13 @@ update_routing() {
 	fi
 }
 
-apply() { edit_config update_routing 'network firewall'; }
+apply() {
+	refresh_routing || return 1
+	edit_config update_routing 'network firewall' || return 1
+	if [ "$(setting enabled)" != 1 ]; then
+		stop_routing
+	fi
+}
 
 rotation_hours() {
 	value=$(setting rotate_hours)
@@ -324,6 +531,7 @@ case "$1" in
 		uci commit proton-pack
 		;;
 	apply) apply ;;
+	refresh-routing) refresh_routing ;;
 	check) check ;;
 	status) status ;;
 	watch)

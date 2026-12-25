@@ -1,5 +1,13 @@
 #!/bin/sh
-# The two jsonfilter forms proton-pack uses, on jq.
-json=$2
-expression=$(echo "$4" | sed 's/^@//; s/\[\*\]/[]/g')
-echo "$json" | jq -r "$expression // empty"
+# The jsonfilter forms proton-pack uses, on jq.
+if [ "$1" = -s ]; then
+	json=$2
+	shift 2
+else
+	json=$(cat)
+fi
+case "$2" in
+	'@.route[@.mask=0].target') expression='.route[]? | select(.mask == 0) | .target' ;;
+	*) expression=$(echo "$2" | sed 's/^@\[/.[/; s/^@//; s/\[\*\]/[]/g') ;;
+esac
+printf '%s\n' "$json" | jq -cr "$expression // empty"

@@ -8,6 +8,7 @@ export PATH="$here/bin:$PATH"
 FAKE=$(mktemp -d)
 export FAKE
 export PROTONPACK_UCI_CONFIG_DIR="$FAKE/config"
+export PROTONPACK_RUN_DIR="$FAKE/run"
 trap 'rm -rf -- "$FAKE"' EXIT
 failures=0
 
@@ -37,6 +38,14 @@ firewall.@zone[0].name=lan
 firewall.@zone[0].network=lan
 firewall.@zone[1].name=visitors
 firewall.@zone[1].network=iot guest
+CONFIG
+	cat >"$FAKE/interfaces.json" <<'CONFIG'
+{"interface":[
+  {"interface":"lan","l3_device":"br-lan","proto":"static"},
+  {"interface":"guest","l3_device":"br-guest","proto":"static"},
+  {"interface":"wan","l3_device":"eth-wan","proto":"dhcp"},
+  {"interface":"internet","l3_device":"remote","proto":"static"}
+]}
 CONFIG
 }
 
@@ -202,9 +211,31 @@ expect_eq "$(get network.protonpack_tunnel.in)" guest "routed network"
 expect_eq "$(get network.protonpack_tunnel.lookup)" "$(get network.protonpack_blackhole.table)" "fallback table"
 expect_eq "$(get network.protonpack_blackhole.type)" blackhole "fallback"
 expect_eq "$(get network.protonpack_refuse6.action)" unreachable "IPv6"
+expect_eq "$(get network.protonpack_local)$(get network.protonpack_local6)" "" "no broad main-table shortcut"
+expect_eq "$(get network.proton.nohostroute)" 1 "no peer host route"
+expect_eq "$(get network.protonpack_dns_route.dest)" "10.2.0.1/32" "DNS always uses the tunnel table"
 expect_eq "$(get firewall.protonpack_forward.src)" visitors "forwarded zone"
 expect_eq "$(get firewall.protonpack_dns.dest_ip)" 10.2.0.1 "DNS"
 expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "reloads"
+grep -q 'iifname "br-guest" oifname != { "proton", "tailscale0", "br-lan" } counter drop' "$FAKE/guard" ||
+	fail "guard must match the source device and only allow trusted interfaces"
+grep -q 'ip -4 rule add pref 5300 iif br-guest to 203.0.113.0/24 lookup 1001 protocol 99' "$FAKE/log" ||
+	fail "missing trusted IPv4 prefix rule"
+grep -q 'ip -6 rule add pref 5300 iif br-guest to 2001:db8:20::/64 lookup 1001 protocol 99' "$FAKE/log" ||
+	fail "missing delegated IPv6 prefix rule"
+grep -q 'ip -4 route replace 198.51.100.0/24 dev br-lan table 1001 proto 99 metric 10 via 203.0.113.2' "$FAKE/log" ||
+	fail "missing configured local route"
+if grep -q '10.2.0.0/24\|eth-wan\|remote' "$FAKE/log" "$FAKE/guard"; then
+	fail "WAN route or device added to the local exception"
+fi
+
+# Interface refresh updates the guard and local prefix rules without reloading netifd.
+sed -i 's/br-guest/br-renamed/g' "$FAKE/interfaces.json"
+run refresh-routing
+expect_eq "$code" 0 "interface refresh exit"
+grep -q 'iifname "br-renamed"' "$FAKE/guard" || fail "stale protected device"
+grep -q 'ip -4 rule del pref 5300 iif br-guest' "$FAKE/log" || fail "stale local route rule"
+expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "no services reloaded during interface refresh"
 
 # Nothing changed: nothing reloads.
 run apply
@@ -214,6 +245,7 @@ expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "reloads without a change"
 echo "proton-pack.main.dns=0" >>"$FAKE/uci"
 run apply
 expect_eq "$(get firewall.protonpack_dns)$(get firewall.protonpack_dns6)" "" "DNS left to the router"
+expect_eq "$(get network.protonpack_dns_route)" "" "DNS route removed"
 cp "$FAKE/uci" "$FAKE/before"
 echo "proton-pack.main.source=nowhere" >>"$FAKE/uci"
 run apply
@@ -226,6 +258,7 @@ run apply
 if grep -q '^[a-z]*\.protonpack_' "$PROTONPACK_UCI_CONFIG_DIR/network" "$PROTONPACK_UCI_CONFIG_DIR/firewall"; then
 	fail "settings left after turning it off"
 fi
+[ ! -f "$FAKE/guard" ] || fail "forward guard left after turning off"
 
 # Own writes must never commit or discard an operator's staged changes.
 reset

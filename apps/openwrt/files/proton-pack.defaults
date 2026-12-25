@@ -9,6 +9,7 @@ chmod 0600 /etc/config/proton-pack /etc/config/network
 
 uci set network.proton=interface
 uci set network.proton.proto=wireguard
+uci set network.proton.nohostroute=1
 uci set network.proton.private_key="$(wg genkey)"
 uci add_list network.proton.addresses=10.2.0.2/32
 uci set network.proton.ip4table=1000

@@ -8,8 +8,9 @@
 | `files/proton-pack.config` | `/etc/config/proton-pack` | Broker URL, token, network, country, rotation |
 | `files/proton-pack.init` | `/etc/init.d/proton-pack` | Runs `proton-pack apply`, then `proton-pack watch` under procd while enabled |
 | `files/proton-pack.defaults` | `/etc/uci-defaults/90-proton-pack` | First install: interface `proton` with a new key and its own routing table, firewall zone `proton` |
+| `files/proton-pack.iface` | `/etc/hotplug.d/iface/99-proton-pack` | Refreshes routing when interfaces or their addresses change |
 
-Dependencies are `kmod-wireguard`, `wireguard-tools`, `jsonfilter` and `uclient-fetch`; the last two ship with OpenWrt. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`); a broker on the LAN over `http` does not.
+Dependencies are `kmod-wireguard`, `wireguard-tools`, `ip-full`, `firewall4`, `jsonfilter` and `uclient-fetch`. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`).
 
 ## Install
 
@@ -24,13 +25,14 @@ Without the SDK, install the dependencies on the router and copy the files by ha
 
 ```bash
 # on the router (opkg on OpenWrt 24.10 and older, apk from 25.12)
-opkg update && opkg install kmod-wireguard wireguard-tools
+opkg update && opkg install kmod-wireguard wireguard-tools ip-full firewall4
 # from a computer with this repository
 scp apps/openwrt/files/proton-pack root@router:/usr/sbin/proton-pack
 scp apps/openwrt/files/proton-pack.config root@router:/etc/config/proton-pack
 scp apps/openwrt/files/proton-pack.init root@router:/etc/init.d/proton-pack
 scp apps/openwrt/files/proton-pack.defaults root@router:/tmp/90-proton-pack
-ssh root@router 'chmod +x /usr/sbin/proton-pack /etc/init.d/proton-pack && sh /tmp/90-proton-pack && /etc/init.d/network restart'
+scp apps/openwrt/files/proton-pack.iface root@router:/etc/hotplug.d/iface/99-proton-pack
+ssh root@router 'chmod +x /usr/sbin/proton-pack /etc/init.d/proton-pack /etc/hotplug.d/iface/99-proton-pack && sh /tmp/90-proton-pack && /etc/init.d/network restart'
 ```
 
 The restart makes the network service load WireGuard support; connections drop for a moment.
@@ -76,15 +78,21 @@ proton-pack status
 
 | Setting | Job |
 | --- | --- |
-| Interface `proton` with `ip4table 1000` | The tunnel's default route stays out of the main table |
-| `rule` priority 5300 | Traffic from the source network to other local networks uses the main table, but not its default route |
-| `rule` priority 5301 | Everything else from the source network uses the tunnel's table |
+| Interface `proton` with `ip4table 1000` and `nohostroute 1` | The tunnel default goes into its own table and the peer endpoint uses ordinary router routing |
+| DNS rule at priority 5299 | When DNS redirection is enabled, Proton DNS always uses the tunnel table |
+| Source rules at priority 5300 | Known local IPv4 and IPv6 destinations use the dedicated local table 1001 |
+| Source rule at priority 5301 | Other IPv4 destinations use the tunnel table |
 | `route` type `blackhole` in that table | Kill switch: with the tunnel down, traffic is dropped instead of leaving through the WAN |
-| `rule6` | Proton is IPv4 only, so the source network's IPv6 internet traffic is refused, not sent through the WAN |
+| IPv6 source rule at priority 5301 | Nonlocal IPv6 traffic is refused |
+| Early nftables forward guard | Traffic received on the selected source device may leave only through the tunnel, a trusted local device, or Tailscale |
 | Firewall `forwarding` | From the source network's zone to `proton` |
 | Firewall `redirect` and `rule` | The source network's IPv4 DNS goes to Proton's resolver in the tunnel, and the router's IPv6 DNS is closed to it |
 
-The priorities come after the rules of `tailscaled` (5210 to 5270), so tailnet addresses stay out of the tunnel when the router also runs Tailscale.
+The priorities come after the rules of `tailscaled` (5210 to 5270), so tailnet addresses use `tailscale0` when the router also runs Tailscale.
+
+The local table uses routes on static local interfaces, including delegated IPv6 routes and configured static routes through those devices. To include a local interface with another protocol, use `uci add_list proton-pack.main.local_network=iot` with its logical network name. Keep uplinks out of this list. The router refreshes these exceptions when interfaces change.
+
+Disable Firewall4 software and hardware flow offloading before enabling Proton Pack routing. Offloaded connections can bypass the forward guard.
 
 With the DNS redirect the source network cannot resolve local names. `dns 0` leaves DNS to the router's resolver, which knows them but asks the internet provider's servers over the WAN.
 
@@ -98,7 +106,7 @@ uci commit proton-pack
 
 ## Footprint
 
-The package adds 11.5 KB of shell and configuration. The rest is WireGuard itself (`kmod-wireguard`, `wireguard-tools`), which any WireGuard setup on OpenWrt needs. At runtime the watcher is one `ash` process that sleeps between checks, plus a short `uclient-fetch` when it changes servers. These numbers have not been measured on a router yet; measure on the target with `df /overlay` before and after installing, `free`, and `grep VmRSS /proc/$(pgrep -f 'proton-pack watch')/status`.
+The package installs shell and configuration files. Its additional disk use depends on whether WireGuard, Firewall4, and `ip-full` are already installed. At runtime the watcher is one `ash` process that sleeps between checks, plus `uclient-fetch` when it changes servers. Measure installed disk and memory use on the target with `df /overlay` before and after installing, `free`, and `grep VmRSS /proc/$(pgrep -f 'proton-pack watch')/status`.
 
 ## Limits
 
