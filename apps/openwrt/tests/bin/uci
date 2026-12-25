@@ -1,19 +1,33 @@
 #!/bin/sh
-# Fake uci over "key=value" lines in $FAKE/uci; lists are "key+=value". State (-P) shares it.
-db="$FAKE/uci"
-touch "$db"
+# The watcher settings and saved state share $FAKE/uci. Committed network and
+# firewall records use their own files, including the private copies.
+config="$PROTONPACK_UCI_CONFIG_DIR"
 while [ $# -gt 0 ]; do
 	case "$1" in
 		-q) shift ;;
-		-P) shift 2 ;;
+		-c) config=$2; shift 2 ;;
+		-C | -P | -t) shift 2 ;;
 		*) break ;;
 	esac
 done
 command=$1
 target=$2
+package=${target%%.*}
+case "$package" in
+	network | firewall | network_* | firewall_*)
+		db="$config/$package"
+		# A private copy's records keep their original names in the fake store.
+		target="${package%%_*}${target#"$package"}"
+		;;
+	*) db="$FAKE/uci" ;;
+esac
+touch "$db"
+staged="$FAKE/staged/$package"
 case "$command" in
 	get)
-		value=$(awk -v key="$target=" 'index($0, key) == 1' "$db" | tail -n 1)
+		set -- "$db"
+		[ ! -f "$staged" ] || set -- "$@" "$staged"
+		value=$(awk -v key="$target=" 'index($0, key) == 1' "$@" | tail -n 1)
 		[ -n "$value" ] || exit 1
 		echo "${value#*=}"
 		;;
@@ -31,7 +45,11 @@ case "$command" in
 		mv "$db.new" "$db"
 		;;
 	show) grep "^$target\." "$db" ;;
-	revert) cp "$FAKE/committed" "$db" ;;
-	commit) cp "$db" "$FAKE/committed" ;;
+	commit)
+		if [ -f "$staged" ]; then
+			cat "$staged" >>"$db" && rm "$staged"
+		fi
+		;;
+	revert) [ ! -f "$staged" ] || rm "$staged" ;;
 	*) exit 1 ;;
 esac

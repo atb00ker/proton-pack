@@ -13,6 +13,7 @@ PEER=protonpack_server
 TABLE=1000   # the routing table of the tunnel's interface (proton-pack.defaults)
 RULES=5300    # after tailscaled's rules (5210 to 5270), before the main table (32766)
 DNS=10.2.0.1  # Proton's resolver, inside the tunnel
+CONFIG_DIR=${PROTONPACK_UCI_CONFIG_DIR:-/etc/config}
 
 setting() { uci -q get "proton-pack.main.$1"; }
 remember() { uci -q -P /var/state set "proton-pack.main.$1=$2"; }
@@ -75,6 +76,48 @@ explain() {
 	return "$code"
 }
 
+private_uci() {
+	operation=$1
+	target=$2
+	uci -q -c "$workspace" -C "$workspace" -t "$workspace/deltas" "$operation" \
+		"${target%%.*}_$suffix${target#"${target%%.*}"}"
+}
+
+# Change copies with unique package names. UCI still reads /tmp/.uci with -t, so
+# using the real package names here would import the operator's staged changes.
+edit_config() (
+	update=$1
+	packages=$2
+	shift 2
+	exec 9<"$CONFIG_DIR" || return 1
+	flock -x 9 || return 1
+	workspace=$(mktemp -d "$CONFIG_DIR/.proton-pack.XXXXXXXX") || return 1
+	trap 'rm -rf -- "$workspace"' EXIT
+	suffix=${workspace##*.}
+	for package in $packages; do
+		cp -p "$CONFIG_DIR/$package" "$workspace/$package.original" &&
+			cp -p "$workspace/$package.original" "$workspace/${package}_$suffix" || return 1
+	done
+	"$update" "$@" || return 1
+	for package in $packages; do
+		private_uci commit "$package" || return 1
+		cmp -s "$CONFIG_DIR/$package" "$workspace/$package.original" || {
+			say "The $package configuration changed during the update. Try again."
+			return 1
+		}
+	done
+	changed=0
+	for package in $packages; do
+		if ! cmp -s "$workspace/${package}_$suffix" "$workspace/$package.original"; then
+			mv -f "$workspace/${package}_$suffix" "$CONFIG_DIR/$package" || return 1
+			changed=1
+		fi
+	done
+	if [ "$changed" = 1 ] && [ "$update" = update_routing ]; then
+		service network reload && service firewall reload
+	fi
+)
+
 # connect <country or empty> <server to avoid or empty>
 connect() {
 	query=""
@@ -93,21 +136,20 @@ connect() {
 	fi
 
 	interface=$(iface)
-	uci -q delete "network.$PEER"
-	uci set "network.$PEER=wireguard_$interface"
-	uci set "network.$PEER.description=$server"
-	uci set "network.$PEER.public_key=$key"
-	uci set "network.$PEER.endpoint_host=${endpoint%:*}"
-	uci set "network.$PEER.endpoint_port=${endpoint##*:}"
-	uci set "network.$PEER.persistent_keepalive=25"
-	uci set "network.$PEER.route_allowed_ips=1"
-	uci add_list "network.$PEER.allowed_ips=0.0.0.0/0"
-	uci commit network
-	ifup "$interface"
+	edit_config save_peer network || return 1
+	ifup "$interface" || return 1
 
 	remember server "$server"
 	remember connected_at "$(date +%s)"
 	say "Connected to $server ($(field "$body" '@.data.country'))."
+}
+
+save_peer() {
+	private_uci delete "network.$PEER" || true
+	put "network.$PEER" "wireguard_$interface" "description=$server" "public_key=$key" \
+		"endpoint_host=${endpoint%:*}" "endpoint_port=${endpoint##*:}" \
+		persistent_keepalive=25 route_allowed_ips=1 &&
+		private_uci add_list "network.$PEER.allowed_ips=0.0.0.0/0"
 }
 
 source_network() {
@@ -118,8 +160,8 @@ source_network() {
 # The firewall zone that holds network <name>.
 zone_of() {
 	index=0
-	while name=$(uci -q get "firewall.@zone[$index].name"); do
-		for network in $(uci -q get "firewall.@zone[$index].network"); do
+	while name=$(private_uci get "firewall.@zone[$index].name"); do
+		for network in $(private_uci get "firewall.@zone[$index].network"); do
 			[ "$network" = "$1" ] && echo "$name" && return 0
 		done
 		index=$((index + 1))
@@ -130,9 +172,9 @@ zone_of() {
 # put <config.section> <type> <option=value>...
 put() {
 	section=$1
-	uci set "$section=$2"
+	private_uci set "$section=$2" || return 1
 	shift 2
-	for option in "$@"; do uci set "$section.$option"; done
+	for option in "$@"; do private_uci set "$section.$option" || return 1; done
 }
 
 # Sends everything that comes in on the source network into the tunnel's own table: other local
@@ -140,7 +182,7 @@ put() {
 # does not carry, is refused instead of leaving through the WAN.
 route_source() {
 	source=$(source_network)
-	[ -n "$(uci -q get "network.$source")" ] || {
+	[ -n "$(private_uci get "network.$source")" ] || {
 		say "There is no network '$source' in /etc/config/network; check proton-pack.main.source."
 		return 1
 	}
@@ -148,21 +190,21 @@ route_source() {
 		say "The network '$source' is in no firewall zone; add it to one first."
 		return 1
 	}
-	put network.protonpack_local rule "in=$source" lookup=main suppress_prefixlength=0 "priority=$RULES"
-	put network.protonpack_tunnel rule "in=$source" "lookup=$TABLE" "priority=$((RULES + 1))"
+	put network.protonpack_local rule "in=$source" lookup=main suppress_prefixlength=0 "priority=$RULES" &&
+	put network.protonpack_tunnel rule "in=$source" "lookup=$TABLE" "priority=$((RULES + 1))" &&
 	put network.protonpack_blackhole route interface=loopback target=0.0.0.0/0 "table=$TABLE" \
-		type=blackhole metric=1000
-	put network.protonpack_local6 rule6 "in=$source" lookup=main suppress_prefixlength=0 "priority=$RULES"
-	put network.protonpack_refuse6 rule6 "in=$source" action=unreachable "priority=$((RULES + 1))"
-	put firewall.protonpack_forward forwarding "src=$zone" "dest=$(iface)"
+		type=blackhole metric=1000 &&
+	put network.protonpack_local6 rule6 "in=$source" lookup=main suppress_prefixlength=0 "priority=$RULES" &&
+	put network.protonpack_refuse6 rule6 "in=$source" action=unreachable "priority=$((RULES + 1))" &&
+	put firewall.protonpack_forward forwarding "src=$zone" "dest=$(iface)" || return 1
 	if [ "$(setting dns)" = 0 ]; then
-		uci -q delete firewall.protonpack_dns
-		uci -q delete firewall.protonpack_dns6
+		private_uci delete firewall.protonpack_dns || true
+		private_uci delete firewall.protonpack_dns6 || true
 	else
 		put firewall.protonpack_dns redirect "src=$zone" "dest=$(iface)" family=ipv4 'proto=tcp udp' \
-			src_dport=53 "dest_ip=$DNS" dest_port=53 target=DNAT reflection=0
+			src_dport=53 "dest_ip=$DNS" dest_port=53 target=DNAT reflection=0 &&
 		put firewall.protonpack_dns6 rule "src=$zone" family=ipv6 'proto=tcp udp' dest_port=53 \
-			target=REJECT
+			target=REJECT || return 1
 	fi
 	return 0
 }
@@ -171,29 +213,36 @@ unroute_source() {
 	for section in network.protonpack_local network.protonpack_tunnel network.protonpack_blackhole \
 		network.protonpack_local6 network.protonpack_refuse6 firewall.protonpack_forward \
 		firewall.protonpack_dns firewall.protonpack_dns6; do
-		uci -q delete "$section"
+		private_uci delete "$section" || true
 	done
 	return 0
 }
 
 # Matches the router's routing and firewall to /etc/config/proton-pack, and reloads them only when
 # something changed, so a boot does not restart the network.
-apply() {
-	before=$(uci -q show network; uci -q show firewall)
+update_routing() {
 	if [ "$(setting enabled)" = 1 ]; then
-		route_source || {
-			uci -q revert network
-			uci -q revert firewall
-			return 1
-		}
+		route_source
 	else
 		unroute_source
 	fi
-	[ "$before" = "$(uci -q show network; uci -q show firewall)" ] && return 0
-	uci commit network
-	uci commit firewall
-	service network reload
-	service firewall reload
+}
+
+apply() { edit_config update_routing 'network firewall'; }
+
+rotation_hours() {
+	value=$(setting rotate_hours)
+	case "$value" in
+		'') echo 0; return ;;
+		*[!0-9]*) say "Ignoring rotate_hours: enter a whole number of hours."; echo 0; return ;;
+	esac
+	while [ "${value#0}" != "$value" ]; do value=${value#0}; done
+	# Keep seconds in range even on a router with 32-bit signed shell arithmetic.
+	if [ "${#value}" -gt 6 ] || [ "${value:-0}" -gt 596523 ]; then
+		say "Ignoring rotate_hours: value is too large."
+		value=0
+	fi
+	echo "${value:-0}"
 }
 
 handshake() {
@@ -220,8 +269,7 @@ check() {
 	since=$(recall connected_at)
 	last=$(handshake)
 	last=${last:-0}
-	rotate=$(setting rotate_hours)
-	rotate=${rotate:-0}
+	rotate=$(rotation_hours)
 	if [ "$last" -eq 0 ] && [ $((now - since)) -ge "$FIRST" ]; then
 		say "No handshake with $server; moving to another server."
 	elif [ "$last" -gt 0 ] && [ $((now - last)) -ge "$STALE" ]; then

@@ -7,6 +7,7 @@ script="$here/../files/proton-pack"
 export PATH="$here/bin:$PATH"
 FAKE=$(mktemp -d)
 export FAKE
+export PROTONPACK_UCI_CONFIG_DIR="$FAKE/config"
 trap 'rm -rf -- "$FAKE"' EXIT
 failures=0
 
@@ -17,7 +18,7 @@ fail() {
 
 reset() {
 	rm -rf "${FAKE:?}"/*
-	mkdir -p "$FAKE/answers"
+	mkdir -p "$FAKE/answers" "$PROTONPACK_UCI_CONFIG_DIR"
 	echo "router-token" >"$FAKE/token"
 	echo 1000 >"$FAKE/now"
 	cat >"$FAKE/uci" <<'CONFIG'
@@ -25,15 +26,18 @@ proton-pack.main.enabled=1
 proton-pack.main.broker=http://192.0.2.10:3000
 proton-pack.main.token=router-token
 proton-pack.main.interface=proton
+CONFIG
+	cat >"$PROTONPACK_UCI_CONFIG_DIR/network" <<'CONFIG'
 network.proton.private_key=private
 network.lan=interface
 network.guest=interface
+CONFIG
+	cat >"$PROTONPACK_UCI_CONFIG_DIR/firewall" <<'CONFIG'
 firewall.@zone[0].name=lan
 firewall.@zone[0].network=lan
 firewall.@zone[1].name=visitors
 firewall.@zone[1].network=iot guest
 CONFIG
-	cp "$FAKE/uci" "$FAKE/committed"
 }
 
 answer() {
@@ -106,6 +110,39 @@ answer '/v1/peer?avoid=CH%231' 200 "$(peer 'CH#2' CH 198.51.100.2)"
 : >"$FAKE/requests"
 run check
 expect_eq "$(requests)" '/v1/peer?avoid=CH%231' "rotation request"
+
+# The shell interprets leading zeros as octal unless the watcher strips them.
+for hours in 08 09 5h ''; do
+	reset
+	answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+	run check
+	echo 4700 >"$FAKE/now"
+	echo 4690 >"$FAKE/handshake"
+	: >"$FAKE/requests"
+	printf 'proton-pack.main.rotate_hours=%s\n' "$hours" >>"$FAKE/uci"
+	run check
+	expect_eq "$code" 0 "rotation value '$hours' exit"
+	expect_eq "$(requests)" "" "rotation value '$hours' keeps the peer"
+	if [ "$hours" = 5h ]; then
+		case "$output" in *"Ignoring rotate_hours"*) ;; *) fail "invalid rotation warning: $output" ;; esac
+	fi
+done
+
+reset
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run check
+answer '/v1/peer?avoid=CH%231' 200 "$(peer 'CH#2' CH 198.51.100.2)"
+printf '%s\n' 'proton-pack.main.rotate_hours=010' >>"$FAKE/uci"
+echo 33400 >"$FAKE/now"
+echo 33390 >"$FAKE/handshake"
+: >"$FAKE/requests"
+run check
+expect_eq "$(requests)" "" "010 hours has not elapsed at nine hours"
+echo 37000 >"$FAKE/now"
+echo 36990 >"$FAKE/handshake"
+run check
+expect_eq "$code" 0 "010 hours exit after rotation"
+expect_eq "$(requests)" '/v1/peer?avoid=CH%231' "010 hours rotates at ten hours"
 
 # After a reboot the configured server stays while it answers.
 reset
@@ -186,8 +223,28 @@ expect_eq "$(get network.protonpack_tunnel.in)" guest "routing after a refused a
 cp "$FAKE/before" "$FAKE/uci"
 echo "proton-pack.main.enabled=0" >>"$FAKE/uci"
 run apply
-if grep -q '^[a-z]*\.protonpack_' "$FAKE/uci"; then
-	fail "settings left after turning it off: $(grep protonpack_ "$FAKE/uci")"
+if grep -q '^[a-z]*\.protonpack_' "$PROTONPACK_UCI_CONFIG_DIR/network" "$PROTONPACK_UCI_CONFIG_DIR/firewall"; then
+	fail "settings left after turning it off"
+fi
+
+# Own writes must never commit or discard an operator's staged changes.
+reset
+mkdir -p "$FAKE/staged"
+echo 'network.lan.description=operator_pending' >"$FAKE/staged/network"
+echo 'firewall.operator_pending=rule' >"$FAKE/staged/firewall"
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run connect
+expect_eq "$code" 0 "connect with staged changes"
+expect_eq "$(get network.protonpack_server.description)" 'CH#1' "peer committed"
+echo 'proton-pack.main.source=unknown' >>"$FAKE/uci"
+run apply
+expect_eq "$code" 1 "failed apply with staged changes"
+expect_eq "$(cat "$FAKE/staged/network" 2>/dev/null || true)" \
+	'network.lan.description=operator_pending' "network delta still staged"
+expect_eq "$(cat "$FAKE/staged/firewall" 2>/dev/null || true)" \
+	'firewall.operator_pending=rule' "firewall delta still staged"
+if grep -q operator_pending "$PROTONPACK_UCI_CONFIG_DIR/network" "$PROTONPACK_UCI_CONFIG_DIR/firewall"; then
+	fail "operator delta appeared in committed configuration"
 fi
 
 if [ "$failures" -gt 0 ]; then
