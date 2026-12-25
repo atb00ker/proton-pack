@@ -36,6 +36,8 @@ struct StoredClient {
     public_key: String,
     token_hash: String,
     certificate_expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate_session: Option<String>,
 }
 
 /// Registered clients as JSON in one file.
@@ -65,6 +67,7 @@ impl ClientStore for FileClientStore {
                 public_key: client.public_key,
                 token_hash: client.token_hash,
                 certificate_expires_at: client.certificate_expires_at,
+                certificate_session: client.certificate_session,
                 certificate_error: None,
             })
             .collect())
@@ -78,6 +81,7 @@ impl ClientStore for FileClientStore {
                 public_key: client.public_key.clone(),
                 token_hash: client.token_hash.clone(),
                 certificate_expires_at: client.certificate_expires_at,
+                certificate_session: client.certificate_session.clone(),
             })
             .collect();
         let bytes = serde_json::to_vec_pretty(&stored)
@@ -93,6 +97,8 @@ struct StoredKey {
     private_key: String,
     public_key: String,
     certificate_expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate_session: Option<String>,
 }
 
 /// The tunnel's key pair as JSON in one file.
@@ -119,6 +125,7 @@ impl TunnelKeyStore for FileTunnelKeyStore {
             private_key: stored.private_key,
             public_key: stored.public_key,
             certificate_expires_at: stored.certificate_expires_at,
+            certificate_session: stored.certificate_session,
         }))
     }
 
@@ -127,6 +134,7 @@ impl TunnelKeyStore for FileTunnelKeyStore {
             private_key: key.private_key.clone(),
             public_key: key.public_key.clone(),
             certificate_expires_at: key.certificate_expires_at,
+            certificate_session: key.certificate_session.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&stored)
             .map_err(|error| DomainError::internal("state.tunnel.encode.failed", error))?;
@@ -151,6 +159,7 @@ mod tests {
             public_key: "key".to_owned(),
             token_hash: "hash".to_owned(),
             certificate_expires_at: Some(42),
+            certificate_session: Some("session".into()),
             certificate_error: None,
         };
         store.save(std::slice::from_ref(&client)).expect("saved");
@@ -171,7 +180,8 @@ mod tests {
         let key = TunnelKey {
             private_key: "private".to_owned(),
             public_key: "public".to_owned(),
-            certificate_expires_at: None,
+            certificate_expires_at: Some(42),
+            certificate_session: Some("session".into()),
         };
         store.save(&key).expect("saved");
         assert_eq!(store.load().expect("loaded"), Some(key));

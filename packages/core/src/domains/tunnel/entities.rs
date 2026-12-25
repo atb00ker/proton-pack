@@ -19,6 +19,8 @@ pub struct TunnelKey {
     pub public_key: String,
     /// Unix seconds when the Proton certificate for `public_key` expires, once registered.
     pub certificate_expires_at: Option<i64>,
+    /// Identifies the login under which this certificate was issued.
+    pub certificate_session: Option<String>,
 }
 
 impl fmt::Debug for TunnelKey {

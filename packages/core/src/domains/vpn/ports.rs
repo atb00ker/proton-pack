@@ -10,6 +10,11 @@ use crate::shared::errors::DomainResult;
 pub trait VpnProvider: Send + Sync {
     fn session(&self) -> SessionState;
 
+    /// Identifies the login that issued the current certificates. Token refresh keeps it.
+    fn certificate_session(&self) -> DomainResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Validates that a WireGuard public key can be used to request a certificate.
     fn validate_public_key(&self, public_key: &str) -> DomainResult<()>;
 

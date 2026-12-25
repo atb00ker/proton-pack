@@ -14,6 +14,7 @@ use crate::shared::errors::DomainResult;
 struct Connection {
     peer: Peer,
     connected_at: i64,
+    session: Option<String>,
 }
 
 struct Inner {
@@ -51,6 +52,7 @@ impl TunnelService {
                     private_key,
                     public_key,
                     certificate_expires_at: None,
+                    certificate_session: None,
                 };
                 keys.save(&key)?;
                 key
@@ -73,13 +75,20 @@ impl TunnelService {
     /// Connects when nothing is connected yet, and moves to another server in the same country
     /// when the current one stopped answering. Called on a short interval.
     pub async fn check(&self, now: i64) -> DomainResult<()> {
+        let session = self.vpn.certificate_session()?;
         let traffic = self.traffic();
         let (country, tried) = {
             let mut inner = self.lock();
             inner
                 .failed
                 .retain(|(_, failed_at)| now.saturating_sub(*failed_at) < FAILURE_WINDOW);
-            if let Some(connection) = &inner.connection {
+            if inner
+                .connection
+                .as_ref()
+                .is_some_and(|connection| connection.session != session)
+            {
+                inner.failed.clear();
+            } else if let Some(connection) = &inner.connection {
                 if now - connection.connected_at < FIRST_HANDSHAKE_SECONDS || traffic.fresh(now) {
                     return Ok(());
                 }
@@ -108,8 +117,10 @@ impl TunnelService {
 
     pub fn status(&self, now: i64) -> TunnelStatus {
         let traffic = self.traffic();
+        let session = self.vpn.certificate_session().ok();
         let inner = self.lock();
         let state = match &inner.connection {
+            Some(connection) if Some(&connection.session) != session.as_ref() => TunnelState::Down,
             None if inner.error.is_some() => TunnelState::Down,
             None => TunnelState::Connecting,
             Some(_) if traffic.fresh(now) => TunnelState::Up,
@@ -156,17 +167,18 @@ impl TunnelService {
         let result = self.try_connect(country.as_deref(), tried, now).await;
         let mut inner = self.lock();
         match &result {
-            Ok(peer) => {
+            Ok((peer, session)) => {
                 inner.country = country;
                 inner.connection = Some(Connection {
                     peer: peer.clone(),
                     connected_at: now,
+                    session: session.clone(),
                 });
                 inner.error = None;
             }
             Err(error) => inner.error = Some(error.to_string()),
         }
-        result
+        result.map(|(peer, _)| peer)
     }
 
     async fn try_connect(
@@ -174,35 +186,42 @@ impl TunnelService {
         country: Option<&str>,
         tried: &[String],
         now: i64,
-    ) -> DomainResult<Peer> {
+    ) -> DomainResult<(Peer, Option<String>)> {
         let key = self.lock().key.clone();
-        let valid = certificate_valid(key.certificate_expires_at, now);
+        let valid = key.certificate_session == self.vpn.certificate_session()?
+            && certificate_valid(key.certificate_expires_at, now);
         let key = if valid {
             key
         } else {
             self.certified_key(now).await?
         };
         let peer = self.vpn.pick_tunnel(country, tried, now, valid).await?;
+        self.vpn.verify_session(&key.certificate_session)?;
         self.driver.connect(&key.private_key, &peer)?;
-        Ok(peer)
+        Ok((peer, key.certificate_session))
     }
 
     /// The key, after registering or renewing its certificate when due.
     async fn certified_key(&self, now: i64) -> DomainResult<TunnelKey> {
         let key = self.lock().key.clone();
-        if !certificate_due(key.certificate_expires_at, now) {
+        if key.certificate_session == self.vpn.certificate_session()?
+            && !certificate_due(key.certificate_expires_at, now)
+        {
             return Ok(key);
         }
-        let expires_at = self
+        let (expires_at, session) = self
             .vpn
             .certify(&key.public_key, TUNNEL_DEVICE_NAME)
             .await?;
         let key = TunnelKey {
             certificate_expires_at: Some(expires_at),
+            certificate_session: session,
             ..key
         };
+        let mut inner = self.lock();
+        self.vpn.verify_session(&key.certificate_session)?;
         self.keys.save(&key)?;
-        self.lock().key = key.clone();
+        inner.key = key.clone();
         Ok(key)
     }
 
@@ -232,6 +251,7 @@ mod tests {
     const NOW: i64 = 1_000_000;
 
     struct FakeProvider {
+        certificate_session: Mutex<Option<String>>,
         certified: AtomicUsize,
         expired: AtomicBool,
         unreachable: AtomicBool,
@@ -261,6 +281,10 @@ mod tests {
             } else {
                 SessionState::Active
             }
+        }
+
+        fn certificate_session(&self) -> DomainResult<Option<String>> {
+            Ok(self.certificate_session.lock().expect("lock").clone())
         }
 
         fn validate_public_key(&self, _public_key: &str) -> DomainResult<()> {
@@ -356,6 +380,7 @@ mod tests {
 
     fn setup(country: Option<&str>) -> Setup {
         let provider = Arc::new(FakeProvider {
+            certificate_session: Mutex::new(None),
             certified: AtomicUsize::new(0),
             expired: AtomicBool::new(false),
             unreachable: AtomicBool::new(false),
@@ -392,6 +417,24 @@ mod tests {
         assert_eq!(status.country.as_deref(), Some("CH"));
         handshake(&setup.driver, NOW + 5);
         assert!(setup.tunnel.ready(NOW + 10));
+    }
+
+    #[tokio::test]
+    async fn a_new_login_renews_a_live_tunnel_certificate() {
+        let setup = setup(None);
+        let session = &setup.provider.certificate_session;
+        *session.lock().expect("lock") = Some("first".to_owned());
+        setup.tunnel.check(NOW).await.expect("connect");
+        handshake(&setup.driver, NOW + 5);
+        assert!(setup.tunnel.ready(NOW + 10));
+
+        *session.lock().expect("lock") = Some("second".to_owned());
+        assert!(!setup.tunnel.ready(NOW + 10));
+        setup.tunnel.check(NOW + 10).await.expect("reconnect");
+        assert!(setup.tunnel.ready(NOW + 10));
+        assert_eq!(setup.provider.certified.load(Ordering::SeqCst), 2);
+        let stored = setup.keys.load().expect("load").expect("key");
+        assert_eq!(stored.certificate_session.as_deref(), Some("second"));
     }
 
     #[tokio::test]
