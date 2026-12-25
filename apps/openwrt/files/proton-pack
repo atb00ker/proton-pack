@@ -4,7 +4,7 @@
 # client token; it never signs in to Proton. See README.md.
 #
 # Exit codes: 0 done, 1 usage or setup, 2 token refused, 3 unknown country, 4 broker cannot
-# hand out a server, 5 broker unreachable.
+# hand out a server, 5 broker unreachable, 6 source routing not active.
 
 STALE=180     # seconds without a handshake before moving to another server
 FIRST=30      # seconds a new server gets for its first handshake
@@ -116,7 +116,7 @@ edit_config() (
 			changed=1
 		fi
 	done
-	if [ "$changed" = 1 ] && [ "$update" = update_routing ]; then
+	if [ "$update" = update_routing ] && { [ "$changed" = 1 ] || [ "${1:-}" = retry ]; }; then
 		service network reload && service firewall reload
 	fi
 )
@@ -165,11 +165,18 @@ valid_device() {
 	[ "${#1}" -le 15 ]
 }
 
+network_names() {
+	uci -q show network |
+		sed -n 's/^network\.\([a-zA-Z0-9_][a-zA-Z0-9_]*\)=interface$/\1/p' |
+		awk '{ printf "%s%s", NR == 1 ? "" : " ", $0 } END { print "" }'
+}
+
 # Report the device that owns L3 traffic, for example br-lan instead of a bridge port.
 source_device() (
 	name=$1
 	if [ "$(uci -q get "network.$name")" != interface ]; then
-		say "There is no network '$name' in /etc/config/network; check proton-pack.main.source."
+		names=$(network_names)
+		say "There is no network '$name' in /etc/config/network. Available networks: ${names:-none}."
 		return 1
 	fi
 	status=$(ubus call "network.interface.$name" status) || return 1
@@ -293,7 +300,7 @@ install_local_routes() (
 # A separate early chain drops before Firewall4's established-connection accept.
 # The replacement is one kernel transaction; fw4 reload does not remove this table.
 install_guard() (
-	ingress=$1
+	ingresses=$1
 	tunnel=$2
 	devices=$3
 	{
@@ -304,19 +311,28 @@ install_guard() (
 add table inet proton_pack_router
 add chain inet proton_pack_router forward { type filter hook forward priority -10; policy accept; }
 RULES
-		printf 'add rule inet proton_pack_router forward iifname "%s" oifname != { "%s", "tailscale0"' "$ingress" "$tunnel"
-		for device in $devices; do
-			[ "$device" = tailscale0 ] || printf ', "%s"' "$device"
+		for ingress in $ingresses; do
+			printf 'add rule inet proton_pack_router forward iifname "%s" oifname != { "%s", "tailscale0"' "$ingress" "$tunnel"
+			for device in $devices; do
+				[ "$device" = tailscale0 ] || printf ', "%s"' "$device"
+			done
+			printf ' } counter drop\n'
 		done
-		printf ' } counter drop\n'
 	} | nft -f -
 )
 
-refresh_routing() (
-	[ "$(setting enabled)" = 1 ] || return 0
+guarded_devices() {
+	nft list chain inet proton_pack_router forward 2>/dev/null |
+		sed -n 's/^[[:space:]]*iifname "\([a-zA-Z0-9_.:-][a-zA-Z0-9_.:-]*\)" oifname != .* drop$/\1/p'
+}
+
+routing_lock() {
 	mkdir -p "$RUN_DIR" || return 1
 	exec 8<"$RUN_DIR" || return 1
-	flock -x 8 || return 1
+	flock "$@" 8
+}
+
+refresh_policy() (
 	[ "$(setting enabled)" = 1 ] || return 0
 	source=$(source_network)
 	ingress=$(source_device "$source") || return 1
@@ -333,26 +349,38 @@ refresh_routing() (
 		return 1
 	fi
 	devices=$(local_devices "$ingress" "$tunnel") || return 1
-	install_guard "$ingress" "$tunnel" "$devices" || return 1
+	guarded=$({ guarded_devices; printf '%s\n' "$ingress"; } | sort -u)
+	install_guard "$guarded" "$tunnel" "$devices" || return 1
 	desired_routes=$(mktemp "$RUN_DIR/routes.XXXXXXXX") || return 1
 	trap 'rm -f -- "$desired_routes"' EXIT
 	for device in $devices; do
 		local_routes 4 "$device"
 		local_routes 6 "$device"
 	done > "$desired_routes"
-	install_local_routes "$ingress" "$desired_routes"
+	install_local_routes "$ingress" "$desired_routes" || return 1
+	if [ "${1:-}" = finalize ] && [ "$guarded" != "$ingress" ]; then
+		install_guard "$ingress" "$tunnel" "$devices" || return 1
+	fi
 )
 
-stop_routing() (
-	[ -d "$RUN_DIR" ] || return 0
-	exec 8<"$RUN_DIR" || return 1
-	flock -x 8 || return 1
-	[ "$(setting enabled)" != 1 ] || return 0
+refresh_routing() (
+	[ "$(setting enabled)" = 1 ] || return 0
+	# A concurrent apply refreshes again after network reload. Hotplug must
+	# not wait on it because network reload may still be delivering events.
+	routing_lock -n || return 0
+	if [ -f "$RUN_DIR/apply-pending" ]; then
+		refresh_policy
+	else
+		refresh_policy finalize
+	fi
+)
+
+stop_routing() {
 	clear_local_routes || return 1
 	if nft list table inet proton_pack_router >/dev/null 2>&1; then
 		nft delete table inet proton_pack_router || return 1
 	fi
-)
+}
 
 # The firewall zone that holds network <name>.
 zone_of() {
@@ -429,13 +457,33 @@ update_routing() {
 	fi
 }
 
-apply() {
-	refresh_routing || return 1
-	edit_config update_routing 'network firewall' || return 1
-	if [ "$(setting enabled)" != 1 ]; then
-		stop_routing
+apply_failed() {
+	if [ -n "$(guarded_devices)" ]; then
+		say "Apply failed. The existing Proton Pack forward guard remains installed."
+	else
+		say "Apply failed. No Proton Pack forward guard is installed. Source traffic can use the WAN."
 	fi
+	return 1
 }
+
+apply() (
+	routing_lock -x || { apply_failed; return 1; }
+	# Keep both the previously guarded and proposed devices protected until
+	# the configuration and new policy have been applied successfully.
+	retry=
+	[ ! -f "$RUN_DIR/apply-pending" ] || retry=retry
+	touch "$RUN_DIR/apply-pending" || { apply_failed; return 1; }
+	if [ "$(setting enabled)" = 1 ]; then
+		refresh_policy || { apply_failed; return 1; }
+	fi
+	edit_config update_routing 'network firewall' "$retry" || { apply_failed; return 1; }
+	if [ "$(setting enabled)" = 1 ]; then
+		refresh_policy finalize || { apply_failed; return 1; }
+	else
+		stop_routing || { apply_failed; return 1; }
+	fi
+	rm -f "$RUN_DIR/apply-pending"
+)
 
 rotation_hours() {
 	value=$(setting rotate_hours)
@@ -489,6 +537,120 @@ check() {
 	connect "$country" "$server"
 }
 
+# A forwarded IPv4 lookup needs a source host address, not the router address.
+probe_source_ipv4() (
+	addresses=$(ip -j -4 addr show dev "$1" 2>/dev/null) || return 1
+	printf '%s\n' "$addresses" | jsonfilter -e '@[*].addr_info[*]' |
+		while IFS= read -r entry; do
+			printf '%s %s\n' "$(field "$entry" '@.local')" "$(field "$entry" '@.prefixlen')"
+		done | awk '
+			function number(address, octet) {
+				split(address, octet, ".")
+				return ((octet[1] * 256 + octet[2]) * 256 + octet[3]) * 256 + octet[4]
+			}
+			NF == 2 && $1 ~ /^[0-9.]+$/ && $2 ~ /^[0-9]+$/ {
+				value = number($1)
+				own[value] = 1
+				addresses[++count] = value
+				masks[count] = $2
+			}
+			END {
+				for (entry = 1; entry <= count; entry++) {
+					mask = masks[entry]
+					if (mask > 31) continue
+					size = 2 ^ (32 - mask)
+					base = int(addresses[entry] / size) * size
+					first = base + (mask == 31 ? 0 : 1)
+					last = base + size - (mask == 31 ? 1 : 2)
+					for (host = first; host <= last && host <= first + count; host++) {
+						if (host in own) continue
+						printf "%d.%d.%d.%d\n", int(host / 16777216), int(host / 65536) % 256, int(host / 256) % 256, host % 256
+						exit
+					}
+				}
+			}'
+)
+
+ipv6_denied() (
+	ingress=$1
+	rules=$(ip -j -6 rule show 2>/dev/null) || return 1
+	printf '%s\n' "$rules" | jsonfilter -e '@[*]' |
+		while IFS= read -r rule; do
+			[ "$(field "$rule" '@.iif')" = "$ingress" ] &&
+				[ "$(field "$rule" '@.priority')" = "$((RULES + 1))" ] &&
+				[ "$(field "$rule" '@.src')" = all ] &&
+				[ -z "$(field "$rule" '@.dst')" ] &&
+				[ "$(field "$rule" '@.action')" = unreachable ] && printf '%s\n' blocked
+		done | grep -qx blocked
+)
+
+routing_problem() (
+	source=$1
+	tunnel=$2
+	ready=$3
+	if [ "$(setting enabled)" != 1 ]; then
+		echo 'Routing is disabled by the enabled setting.'
+		return 0
+	fi
+	if ! ingress=$(source_device "$source" 2>&1); then
+		printf '%s\n' "${ingress:-The source device could not be resolved.}"
+		return 0
+	fi
+	if nft list flowtable inet fw4 ft >/dev/null 2>&1; then
+		echo 'Firewall flow offloading prevents verifying the source guard.'
+		return 0
+	fi
+	if ! nft list chain inet proton_pack_router forward 2>/dev/null |
+		grep -F "iifname \"$ingress\" oifname != " |
+		grep -F "\"$tunnel\"" | grep -q ' drop$'; then
+		printf 'The forward guard is missing for %s. Source traffic can use the WAN.\n' "$ingress"
+		return 0
+	fi
+	source_address=$(probe_source_ipv4 "$ingress")
+	if [ -z "$source_address" ]; then
+		printf 'No source IPv4 host address is available to verify routing on %s.\n' "$ingress"
+		return 0
+	fi
+	destinations='1.1.1.1 208.67.222.222'
+	[ "$(setting dns)" = 0 ] || destinations="$destinations $DNS"
+	for destination in $destinations; do
+		if ! route=$(ip -j -4 route get "$destination" from "$source_address" iif "$ingress" 2>/dev/null); then
+			[ "$ready" = up ] || continue
+			printf 'There is no effective IPv4 tunnel route to %s.\n' "$destination"
+			return 0
+		fi
+		output=$(field "$route" '@[*].dev')
+		if [ "$output" != "$tunnel" ]; then
+			printf 'IPv4 traffic to %s uses %s. The expected tunnel device is %s.\n' "$destination" "${output:-no device}" "$tunnel"
+			return 0
+		fi
+	done
+	if ! ipv6_denied "$ingress"; then
+		printf 'The IPv6 unreachable rule is missing for %s.\n' "$ingress"
+		return 0
+	fi
+	if ! addresses=$(ip -j -6 addr show dev "$ingress" scope global 2>/dev/null); then
+		printf 'IPv6 addresses on %s could not be verified.\n' "$ingress"
+		return 0
+	fi
+	ipv6_sources=$(field "$addresses" '@[*].addr_info[*].local')
+	for address in ${ipv6_sources:-none}; do
+		for destination in 2606:4700:4700::1111 3000::1; do
+			set -- "$destination" iif "$ingress"
+			[ "$address" = none ] || set -- "$@" from "$address"
+			if route=$(LC_ALL=C ip -j -6 route get "$@" 2>&1); then
+				output=$(field "$route" '@[*].dev')
+				printf 'IPv6 traffic to %s has a route via %s.\n' "$destination" "${output:-an unknown device}"
+				return 0
+			fi
+			case "$route" in
+				*'Network unreachable'* | *'Network is unreachable'*) ;;
+				*) printf 'The IPv6 route to %s could not be verified.\n' "$destination"; return 0 ;;
+			esac
+		done
+	done
+)
+
 status() {
 	interface=$(iface)
 	server=$(recall server)
@@ -502,13 +664,18 @@ status() {
 	else
 		state=down
 	fi
+	source=$(source_network)
+	reason=$(routing_problem "$source" "$interface" "$state")
+	[ -z "$reason" ] || state='not routed'
 	country=$(setting country)
 	echo "state: $state"
-	echo "network: $(source_network)"
+	echo "network: $source"
 	echo "country: ${country:-any}"
 	echo "server: ${server:-none}"
+	[ -z "$reason" ] || echo "reason: $reason"
 	[ "$last" -gt 0 ] && echo "last handshake: $((now - last)) seconds ago"
 	wg show "$interface" transfer 2>/dev/null | awk '{ print "received: " $2 " bytes"; print "sent: " $3 " bytes"; exit }'
+	[ "$state" != 'not routed' ] || return 6
 	[ "$state" = up ]
 }
 
