@@ -49,7 +49,13 @@ curl --fail -X POST http://192.168.1.2:3000/v1/clients \
   -d '{"name":"router","publicKey":"<wireguard public key>"}'
 ```
 
-The answer shows the client token once; the server keeps only its SHA-256 hash. The client then asks `GET /v1/peer` (optionally `?country=CH` and `&avoid=<server name>`) with that token and gets the endpoint, the server public key, its tunnel address and DNS. `DELETE /v1/clients/<name>` with the administrator token revokes a client. The [OpenWrt package](../apps/openwrt/README.md) does all of this on a router, and sends its token as the HTTP Basic password, which the API also accepts. The interactive API reference is at `/ui`.
+The answer shows the client token once. The server keeps only its SHA-256 hash. The client then asks `GET /v1/peer` (optionally `?country=CH` and `&avoid=<server name>`) with that token and gets the endpoint, server public key, tunnel address, and DNS. The [OpenWrt package](../apps/openwrt/README.md) requests peers on the router using its token as the HTTP Basic password. The interactive API reference is at `/ui`.
+
+## Removing a Client and Restoring State
+
+`DELETE /v1/clients/<name>` with the administrator token removes the local registration immediately. The client token can no longer request peers from this broker. Proton may still accept the WireGuard key until its last issued certificate expires. The broker requests certificates with a lifetime of one year and sends no revocation request when removing a client.
+
+A state-volume backup can restore old client tokens, a Proton session, and the tunnel's WireGuard key. Restore the volume with the broker stopped and keep the API restricted to trusted administrators during recovery. Remove registrations that should have stayed deleted and sign in again before putting the broker back into service. A restored session or key you believe was exposed needs to be handled at Proton as well.
 
 ## Tunnel for Other Containers
 
