@@ -10,6 +10,7 @@ pub mod routes;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::middleware::{from_fn, map_response};
 use proton_pack_core::{VpnService, hash_token};
 use proton_pack_middleware::{
@@ -41,14 +42,14 @@ pub fn create_app(dependencies: AppDependencies) -> Router {
         admin_token_hash: hash_token(&admin_token).into(),
     };
 
-    let (router, openapi) =
-        routes::router(state.config.server, state.tunnel.is_some()).split_for_parts();
+    let (router, openapi) = routes::router(&state).split_for_parts();
 
     // `layer` wraps everything added before it, so the last layer is the outermost.
     router
         .merge(routes::docs::router(openapi))
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
+        .layer(DefaultBodyLimit::max(4096))
         .layer(map_response(helpers::auth::challenge))
         .layer(from_fn(deadline))
         .layer(catch_panics())

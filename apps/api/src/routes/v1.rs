@@ -1,28 +1,34 @@
 //! Router API: clients register once with the administrator token, then fetch peers with their
 //! own token. Keep it on the LAN.
 
-use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
+use axum::middleware::from_fn_with_state;
+use axum::{Extension, Json};
 use proton_pack_contracts::{
     CountryResponse, DetailsResponse, ErrorResponse, ListResponse, PeerQuery, PeerResponse,
     RegisterClientRequest, RegisteredClient, StatusResponse,
 };
+use proton_pack_core::Client;
 use proton_pack_middleware::{HttpError, JsonBody, PathParams, QueryParams};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::config::AppState;
-use crate::helpers::auth::{admin, client, new_token};
+use crate::helpers::auth::{new_token, require_admin, require_client};
 use crate::helpers::tasks::now;
 
-pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new()
+pub fn router(state: &AppState) -> OpenApiRouter<AppState> {
+    let admin = OpenApiRouter::new()
         .routes(routes!(register))
         .routes(routes!(remove))
+        .route_layer(from_fn_with_state(state.clone(), require_admin));
+    let clients = OpenApiRouter::new()
         .routes(routes!(peer))
         .routes(routes!(countries))
         .routes(routes!(status))
+        .route_layer(from_fn_with_state(state.clone(), require_client));
+    admin.merge(clients)
 }
 
 #[utoipa::path(
@@ -35,15 +41,14 @@ pub fn router() -> OpenApiRouter<AppState> {
         (status = CREATED, description = "Registered; the token is shown once", body = DetailsResponse<RegisteredClient>),
         (status = BAD_REQUEST, description = "Invalid name or key", body = ErrorResponse),
         (status = UNAUTHORIZED, description = "Missing or wrong administrator token", body = ErrorResponse),
+        (status = PAYLOAD_TOO_LARGE, description = "Request body exceeds 4 KiB", body = ErrorResponse),
         (status = UNPROCESSABLE_ENTITY, description = "`CLIENT_EXISTS`", body = ErrorResponse)
     )
 )]
 pub async fn register(
     State(state): State<AppState>,
-    headers: HeaderMap,
     JsonBody(request): JsonBody<RegisterClientRequest>,
 ) -> Result<(StatusCode, Json<DetailsResponse<RegisteredClient>>), HttpError> {
-    admin(&state, &headers)?;
     let token = new_token()?;
     let registered = state
         .vpn
@@ -71,10 +76,8 @@ pub async fn register(
 )]
 pub async fn remove(
     State(state): State<AppState>,
-    headers: HeaderMap,
     PathParams(name): PathParams<String>,
 ) -> Result<StatusCode, HttpError> {
-    admin(&state, &headers)?;
     state.vpn.remove(&name)?;
     tracing::info!(client = name, "api.clients.removed");
     Ok(StatusCode::NO_CONTENT)
@@ -95,10 +98,9 @@ pub async fn remove(
 )]
 pub async fn peer(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
     QueryParams(query): QueryParams<PeerQuery>,
 ) -> Result<Json<DetailsResponse<PeerResponse>>, HttpError> {
-    let client = client(&state, &headers)?;
     let peer = state
         .vpn
         .peer(
@@ -138,9 +140,7 @@ pub async fn peer(
 )]
 pub async fn countries(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<ListResponse<CountryResponse>>, HttpError> {
-    client(&state, &headers)?;
     let items: Vec<CountryResponse> = state
         .vpn
         .countries()?
@@ -168,9 +168,8 @@ pub async fn countries(
 )]
 pub async fn status(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
 ) -> Result<Json<DetailsResponse<StatusResponse>>, HttpError> {
-    let client = client(&state, &headers)?;
     let status = state.vpn.status(&client);
     Ok(Json(DetailsResponse {
         data: StatusResponse {
@@ -241,6 +240,14 @@ mod tests {
         let status = call(app, "GET", "/v1/status", Some(&token), None).await;
         assert_eq!(status.body["data"]["session"], "active");
         assert_eq!(status.body["data"]["certificateExpiresAt"], 31_536_000);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_body_larger_than_four_kibibytes_after_authentication() {
+        let body = json!({ "name": "router", "publicKey": "a".repeat(4096) });
+        let response = call(app(), "POST", "/v1/clients", Some(ADMIN_TOKEN), Some(body)).await;
+        assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.body["code"], "PAYLOAD_TOO_LARGE");
     }
 
     #[tokio::test]
@@ -329,11 +336,13 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_path_and_query_values_return_the_error_envelope() {
-        for (method, uri) in [
-            ("DELETE", "/v1/clients/%FF"),
-            ("GET", "/v1/peer?country=CH&country=DE"),
+        let app = app();
+        let token = register(app.clone()).await;
+        for (method, uri, credential) in [
+            ("DELETE", "/v1/clients/%FF", ADMIN_TOKEN),
+            ("GET", "/v1/peer?country=CH&country=DE", token.as_str()),
         ] {
-            let response = call(app(), method, uri, Some(ADMIN_TOKEN), None).await;
+            let response = call(app.clone(), method, uri, Some(credential), None).await;
             assert_eq!(response.status, StatusCode::BAD_REQUEST, "{uri}");
             assert_eq!(response.body["code"], "VALIDATION_ERROR", "{uri}");
             assert!(response.body["requestId"].is_string(), "{uri}");

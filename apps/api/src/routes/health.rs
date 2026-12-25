@@ -8,6 +8,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::config::AppState;
+use crate::helpers::tunnel::tunnel_ready;
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -51,10 +52,7 @@ pub async fn health() -> Json<HealthResponse> {
     )
 )]
 pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
-    let ready = state
-        .tunnel
-        .as_ref()
-        .is_none_or(|tunnel| tunnel.ready(crate::helpers::tasks::now()));
+    let ready = tunnel_ready(state.tunnel.as_deref());
     let (status, text) = if ready {
         (StatusCode::OK, "ready")
     } else {

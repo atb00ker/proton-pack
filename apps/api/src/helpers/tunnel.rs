@@ -36,3 +36,7 @@ impl TunnelController {
         self.service.ready(time)
     }
 }
+
+pub fn tunnel_ready(tunnel: Option<&TunnelController>) -> bool {
+    tunnel.is_none_or(|tunnel| tunnel.ready(now()))
+}

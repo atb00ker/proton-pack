@@ -4,6 +4,7 @@
 use std::process::ExitCode;
 
 use proton_pack_api::helpers::bootstrap::ApiContext;
+use proton_pack_api::helpers::probe::HealthListener;
 use proton_pack_api::helpers::serve::{Limits, serve as serve_app};
 use proton_pack_api::helpers::{login, probe, tasks};
 use proton_pack_core::BoxError;
@@ -52,6 +53,7 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
         tunnel,
     } = context;
     let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
+    let health = HealthListener::bind(&config.state_dir)?;
     tracing::info!(
         host = config.host,
         port = config.port,
@@ -62,17 +64,24 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
     );
 
     let maintenance = tokio::spawn(tasks::maintain(vpn, config.refresh_interval));
+    let health_tunnel = tunnel.clone();
+    let health = tokio::spawn(async move {
+        if let Err(error) = health.serve(health_tunnel).await {
+            tracing::error!(error = %error, "api.health.listener.failed");
+        }
+    });
     let watcher = tunnel.map(|tunnel| tokio::spawn(tasks::watch(tunnel)));
-    serve_app(listener, app, Limits::default(), shutdown()).await?;
+    let result = serve_app(listener, app, Limits::default(), shutdown()).await;
 
     // The interface stays: containers that joined this network keep a tunnel that holds
     // their traffic instead of a route around it.
     maintenance.abort();
+    health.abort();
     if let Some(watcher) = watcher {
         watcher.abort();
     }
     tracing::info!("api.server.stopped");
-    Ok(())
+    result.map_err(Into::into)
 }
 
 /// Resolves on Ctrl+C or SIGTERM so in-flight requests can finish.

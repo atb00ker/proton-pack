@@ -13,7 +13,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::Request;
+use axum::http::{HeaderValue, Request, header};
+use axum::response::Response;
 use hyper::body::Incoming;
 use hyper::server::conn::http1::Builder;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -40,12 +41,14 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             header_read: Duration::from_secs(10),
-            connections: 1024,
+            connections: 256,
             // Below the 10 seconds `docker stop` waits before it kills the process.
             shutdown: Duration::from_secs(8),
         }
     }
 }
+
+const BUSY_HEADER_READ: Duration = Duration::from_secs(2);
 
 /// Serves `app` on `listener` until `shutdown` resolves, then gives open requests
 /// [`Limits::shutdown`] to finish and drops the rest, so a stuck request or a slow client cannot
@@ -58,11 +61,8 @@ pub async fn serve(
     limits: Limits,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let mut builder = Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(limits.header_read);
     let slots = Arc::new(Semaphore::new(limits.connections));
+    let spare = limits.connections / 4;
     let graceful = GracefulShutdown::new();
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
@@ -84,13 +84,33 @@ pub async fn serve(
             },
             () = &mut shutdown => break,
         };
-        let service = app.clone().map_request(move |request: Request<Incoming>| {
-            let mut request = request.map(Body::new);
-            request
-                .extensions_mut()
-                .insert(ConnectInfo::<SocketAddr>(peer));
-            request
-        });
+        let mut builder = Builder::new();
+        let header_read = if slots.available_permits() <= spare {
+            limits.header_read.min(BUSY_HEADER_READ)
+        } else {
+            limits.header_read
+        };
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(header_read);
+        let slots = Arc::clone(&slots);
+        let service = app
+            .clone()
+            .map_request(move |request: Request<Incoming>| {
+                let mut request = request.map(Body::new);
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo::<SocketAddr>(peer));
+                request
+            })
+            .map_response(move |mut response: Response| {
+                if slots.available_permits() <= spare {
+                    response
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                }
+                response
+            });
         let service = TowerToHyperService::new(service);
         let connection = graceful.watch(builder.serve_connection(TokioIo::new(stream), service));
         // The set keeps finished tasks until they are joined.
@@ -127,6 +147,9 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::helpers::auth::new_token;
+    use crate::helpers::probe::{HealthListener, ready};
+    use crate::helpers::testing::tunnel_app;
 
     async fn start(limits: Limits) -> (SocketAddr, oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -239,5 +262,64 @@ mod tests {
             .expect("served once the slot is free")
             .expect("task");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn rejects_an_unauthenticated_request_before_asking_for_its_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (app, _) = tunnel_app(true);
+        let server = tokio::spawn(serve(
+            listener,
+            app,
+            Limits::default(),
+            std::future::pending(),
+        ));
+        for (method, path) in [("POST", "/v1/clients"), ("PUT", "/v1/tunnel")] {
+            let mut socket = TcpStream::connect(address).await.expect("connect");
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 8192\r\nExpect: 100-continue\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.expect("headers");
+            let mut status = [0; 12];
+            tokio::time::timeout(Duration::from_secs(1), socket.read_exact(&mut status))
+                .await
+                .expect("answer without reading the body")
+                .expect("status");
+            assert_eq!(&status, b"HTTP/1.1 401");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn private_health_answers_while_the_public_listener_has_no_free_slot() {
+        let dir = std::env::temp_dir().join(format!("proton-pack-{}", new_token().expect("name")));
+        let health = HealthListener::bind(&dir).expect("bind health socket");
+        assert!(
+            HealthListener::bind(&dir).is_err(),
+            "did not replace a live socket"
+        );
+        let health = tokio::spawn(health.serve(None));
+
+        let limits = Limits {
+            connections: 1,
+            ..Limits::default()
+        };
+        let (address, _stop) = start(limits).await;
+        let _held = TcpStream::connect(address).await.expect("take public slot");
+        let public = tokio::spawn(get_root(address));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!public.is_finished());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), ready(&dir))
+                .await
+                .expect("private listener responded")
+                .expect("private response")
+        );
+        public.abort();
+        health.abort();
+        assert!(health.await.expect_err("aborted").is_cancelled());
+        std::fs::remove_file(dir.join(".health.lock")).expect("remove fixture lock");
+        std::fs::remove_dir(dir).expect("remove fixture directory");
     }
 }
