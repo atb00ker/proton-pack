@@ -18,6 +18,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::config::AppConfig;
+use crate::helpers::tunnel::TunnelController;
 use crate::{AppDependencies, create_app};
 
 pub const ADMIN_TOKEN: &str = "admin-token";
@@ -150,7 +151,16 @@ impl TunnelKeyStore for MemoryKeys {
 
 /// An app with the tunnel on (best server anywhere) and the router API on or off.
 pub fn tunnel_app(server: bool) -> (Router, Arc<FakeDriver>) {
-    let vpn = vpn(SessionState::Active);
+    let (app, driver, _) = tunnel_app_with(server, Arc::new(FakeProvider(SessionState::Active)));
+    (app, driver)
+}
+
+pub fn tunnel_app_with(
+    server: bool,
+    provider: Arc<dyn VpnProvider>,
+) -> (Router, Arc<FakeDriver>, Arc<TunnelController>) {
+    let vpn =
+        Arc::new(VpnService::new(provider, Arc::new(MemoryStore::default())).expect("service"));
     let driver = Arc::new(FakeDriver::default());
     let tunnel = TunnelService::new(
         vpn.clone(),
@@ -159,13 +169,14 @@ pub fn tunnel_app(server: bool) -> (Router, Arc<FakeDriver>) {
         None,
     )
     .expect("tunnel");
+    let tunnel = Arc::new(TunnelController::new(tunnel));
     let app = create_app(AppDependencies {
         config: AppConfig { server, ..config() },
         vpn,
-        tunnel: Some(Arc::new(tunnel)),
+        tunnel: Some(tunnel.clone()),
         admin_token: ADMIN_TOKEN.to_owned(),
     });
-    (app, driver)
+    (app, driver, tunnel)
 }
 
 pub fn app() -> Router {

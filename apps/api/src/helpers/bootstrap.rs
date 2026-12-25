@@ -12,13 +12,14 @@ use proton_pack_state::{FileClientStore, FileTunnelKeyStore};
 use proton_pack_wireguard::KernelTunnel;
 
 use crate::config::{AppConfig, Env};
+use crate::helpers::tunnel::TunnelController;
 use crate::{AppDependencies, create_app};
 
 pub struct ApiContext {
     pub config: AppConfig,
     pub app: Router,
     pub vpn: Arc<VpnService>,
-    pub tunnel: Option<Arc<TunnelService>>,
+    pub tunnel: Option<Arc<TunnelController>>,
 }
 
 /// The interface the tunnel creates inside the container.
@@ -53,7 +54,7 @@ impl ApiContext {
         let vpn = Arc::new(VpnService::new(Arc::new(provider), Arc::new(store))?);
 
         let tunnel = match &config.tunnel {
-            Some(settings) => Some(Arc::new(TunnelService::new(
+            Some(settings) => Some(Arc::new(TunnelController::new(TunnelService::new(
                 vpn.clone(),
                 Arc::new(KernelTunnel::new(
                     TUNNEL_INTERFACE,
@@ -61,7 +62,7 @@ impl ApiContext {
                 )),
                 Arc::new(FileTunnelKeyStore::new(config.tunnel_file())),
                 settings.country.as_deref(),
-            )?)),
+            )?))),
             None => None,
         };
 

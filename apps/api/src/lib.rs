@@ -11,18 +11,19 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::middleware::{from_fn, map_response};
-use proton_pack_core::{TunnelService, VpnService, hash_token};
+use proton_pack_core::{VpnService, hash_token};
 use proton_pack_middleware::{
     catch_panics, deadline, method_not_allowed, not_found, request_id, request_logger,
     security_headers,
 };
 
 pub use crate::config::{AppConfig, AppState};
+use crate::helpers::tunnel::TunnelController;
 
 pub struct AppDependencies {
     pub config: AppConfig,
     pub vpn: Arc<VpnService>,
-    pub tunnel: Option<Arc<TunnelService>>,
+    pub tunnel: Option<Arc<TunnelController>>,
     pub admin_token: String,
 }
 

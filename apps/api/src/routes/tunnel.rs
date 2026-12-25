@@ -1,13 +1,11 @@
 //! The container's own tunnel: its state, and switching countries after startup. Both need the
 //! administrator token.
 
-use std::sync::Arc;
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use proton_pack_contracts::{DetailsResponse, ErrorResponse, TunnelCountryRequest, TunnelResponse};
-use proton_pack_core::{DomainError, TunnelService, TunnelStatus};
+use proton_pack_core::{DomainError, TunnelStatus};
 use proton_pack_middleware::{HttpError, JsonBody};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -15,6 +13,7 @@ use utoipa_axum::routes;
 use crate::config::AppState;
 use crate::helpers::auth::admin;
 use crate::helpers::tasks::now;
+use crate::helpers::tunnel::TunnelController;
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(show, switch))
@@ -59,7 +58,7 @@ pub async fn switch(
 ) -> Result<Json<DetailsResponse<TunnelResponse>>, HttpError> {
     admin(&state, &headers)?;
     let status = tunnel(&state)?
-        .set_country(request.country.as_deref(), now())
+        .set_country(request.country.as_deref())
         .await?;
     tracing::info!(
         country = status.country.as_deref().unwrap_or("any"),
@@ -72,10 +71,10 @@ pub async fn switch(
 }
 
 /// The routes are mounted only while the tunnel is on; the error covers a miswired app.
-fn tunnel(state: &AppState) -> Result<&Arc<TunnelService>, DomainError> {
+fn tunnel(state: &AppState) -> Result<&TunnelController, DomainError> {
     state
         .tunnel
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| DomainError::business_rule("The tunnel is turned off.", "TUNNEL_OFF"))
 }
 
@@ -96,10 +95,91 @@ fn response(status: TunnelStatus) -> TunnelResponse {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
-    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
-    use crate::helpers::testing::{ADMIN_TOKEN, app, call, tunnel_app};
+    use async_trait::async_trait;
+    use axum::http::StatusCode;
+    use proton_pack_core::{Catalog, DomainResult, SessionState, VpnProvider};
+    use serde_json::json;
+    use tokio::sync::Notify;
+
+    use crate::helpers::testing::{
+        ADMIN_TOKEN, FakeProvider, app, call, get, tunnel_app, tunnel_app_with,
+    };
+
+    #[derive(Default)]
+    struct SlowProvider {
+        first_call: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl VpnProvider for SlowProvider {
+        fn session(&self) -> SessionState {
+            SessionState::Active
+        }
+
+        async fn catalog(&self) -> DomainResult<Catalog> {
+            FakeProvider(SessionState::Active).catalog().await
+        }
+
+        async fn certify(&self, _public_key: &str, _device_name: &str) -> DomainResult<i64> {
+            if !self.first_call.swap(true, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(i64::MAX)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_country_change_waits_for_the_watcher_while_status_still_answers() {
+        let provider = Arc::new(SlowProvider::default());
+        let (app, driver, tunnel) = tunnel_app_with(true, provider.clone());
+        let watcher = tokio::spawn(async move { tunnel.check().await });
+        tokio::time::timeout(Duration::from_secs(2), provider.entered.notified())
+            .await
+            .expect("watcher reached Proton");
+
+        let change = call(
+            app.clone(),
+            "PUT",
+            "/v1/tunnel",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "country": "DE" })),
+        );
+        tokio::pin!(change);
+        tokio::select! {
+            biased;
+            _ = &mut change => panic!("changed country while reconnect was running"),
+            () = tokio::task::yield_now() => {}
+        }
+        let status = async {
+            let response = call(app.clone(), "GET", "/v1/tunnel", Some(ADMIN_TOKEN), None).await;
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.body["data"]["state"], "connecting");
+            let response = get(app.clone(), "/health/ready").await;
+            assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+        };
+        tokio::time::timeout(Duration::from_secs(2), status)
+            .await
+            .expect("status and readiness responded while Proton was slow");
+
+        provider.release.notify_one();
+        watcher
+            .await
+            .expect("watcher task")
+            .expect("watcher connected");
+        let response = change.await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.body["data"]["country"], "DE");
+        let status = call(app, "GET", "/v1/tunnel", Some(ADMIN_TOKEN), None).await;
+        assert_eq!(status.body["data"]["server"], "DE#1");
+        assert_eq!(*driver.servers.lock().expect("lock"), ["CH#1", "DE#1"]);
+    }
 
     #[tokio::test]
     async fn shows_the_tunnel_to_the_administrator_only() {
