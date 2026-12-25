@@ -1,6 +1,7 @@
 //! `server health`: the container's health check, for images without a shell or HTTP client.
 //! Asks the running server's `/health/ready` on the loopback address and succeeds on `200`.
 
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -14,6 +15,18 @@ pub async fn run() -> ExitCode {
         .ok()
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(3000);
+    let tunnel = match std::env::var("PROTONPACK_TUNNEL").as_deref().map(str::trim) {
+        Ok("true") => "on",
+        Ok("false") | Err(&std::env::VarError::NotPresent) => "off",
+        _ => {
+            _ = writeln!(
+                std::io::stderr().lock(),
+                "api.config.env.invalid PROTONPACK_TUNNEL"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    _ = writeln!(std::io::stdout().lock(), "Tunnel configured: {tunnel}");
     match tokio::time::timeout(TIMEOUT, ready(port)).await {
         Ok(Ok(true)) => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,

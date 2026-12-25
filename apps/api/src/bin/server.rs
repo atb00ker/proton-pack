@@ -56,6 +56,8 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
         host = config.host,
         port = config.port,
         environment = %config.environment,
+        router_api = config.server,
+        tunnel = config.tunnel.is_some(),
         "api.server.listening"
     );
 
