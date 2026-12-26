@@ -2,16 +2,17 @@
 
 The brand for **Proton Pack**, which brings a Proton VPN connection to places the official client cannot go: a Linux Docker container and a small OpenWrt router. Proton Pack is an independent project and is not made by Proton.
 
-The logo is **Aurora**: a shield that runs from violet to mint, with a small router on its corner, on a deep violet rounded square. The colours signal that it works with Proton VPN; the mark is our own and is not Proton's logo.
+The logo is **Aurora**: a shield that runs from violet to mint, with a small router on its corner. It stands on its own, with no tile behind it. The colours signal that it works with Proton VPN; the mark is our own and is not Proton's logo.
 
 ## What's Inside
 
 - `logo/svg` and `logo/png`: every form of the logo.
-  - `proton-pack-icon`: the mark on its deep violet tile, the default. `-on-dark` is for very dark backgrounds, `-light` is the light tile for light surfaces.
+  - `proton-pack-icon`: the mark for light backgrounds, the default. The router is deep violet.
+  - `proton-pack-icon-on-dark`: the mark for dark backgrounds. The router is white.
   - `proton-pack-lockup`: icon plus wordmark. Use this wherever there is room. `-white` is for dark backgrounds.
   - `proton-pack-wordmark`: "Proton Pack" alone, in Inter Display Bold converted to outlines (no font needed). `-white` is for dark backgrounds.
   - `proton-pack-monochrome`: one colour on transparent, for themed icons, pinned tabs and print. `-white` is for dark backgrounds.
-- `icons`: PNGs from 16 to 1024 px (`icon-*`) and on the light tile (`icon-light-*`), `favicon.ico` (16, 32, 48), `favicon.svg` and `favicon-dark.svg`, `apple-touch-icon-180.png`, `android-chrome-192.png` and `-512.png`, `maskable-192.png` and `-512.png`, `monochrome-432.png`, and a `site.webmanifest`.
+- `icons`: PNGs from 16 to 1024 px (`icon-*` for light backgrounds, `icon-on-dark-*` for dark), `favicon.ico` (16, 32, 48), `favicon.svg` (follows the browser theme) and `favicon-dark.svg`, `apple-touch-icon-180.png`, `android-chrome-192.png` and `-512.png`, `maskable-192.png` and `-512.png`, `monochrome-432.png`, and a `site.webmanifest`. Apple touch, maskable and the GitHub avatar sit on plain white because those platforms need a background.
 - `social`: `github-avatar-500` and `banner-1280x640` (repo social preview, README header), plus a dark banner.
 - `colors`: `palette.css` (CSS variables as light-dark() pairs), `tokens.json`, `palette.svg` and `palette.png`.
 
@@ -58,7 +59,7 @@ Space Grotesk for headings and Inter for body text. The wordmark is Inter Displa
 - The shield runs violet to mint and the router is pale. Keep the router on the shield's lower right corner.
 - In text, write "Proton Pack" with both words capitalised.
 - Use the files as they are: no stretching, rotating, outlines, shadows or extra gradients. The gradient in the shield is part of the mark.
-- On dark backgrounds use the on-dark icon and the `-white` lockup and wordmark.
+- Don't put the mark back on a tile. On dark backgrounds use the on-dark icon and the `-white` lockup and wordmark.
 
 ## Branding Permissions
 
