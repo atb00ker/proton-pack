@@ -28,6 +28,15 @@ use crate::routes::Network;
 const TABLE: &str = "proton_pack";
 const CHAIN: &str = "output";
 const PEER_CHAIN: &str = "wireguard";
+const FORWARD_CHAIN: &str = "tailscale_forward";
+const TAILSCALE_INTERFACE: &str = "tailscale0";
+// The bypass bit and mask are part of tailscaled's Linux policy-routing contract.
+const TAILSCALE_BYPASS: u32 = 0x0008_0000;
+const TAILSCALE_MARK_MASK: u32 = 0x00ff_0000;
+const TAILNET: Network = Network {
+    address: Ipv4Addr::new(100, 64, 0, 0),
+    prefix: 10,
+};
 const PROTON_HOSTS: &str = "proton_hosts";
 const ACCEPT: u32 = 1;
 const DROP: u32 = 0;
@@ -47,8 +56,9 @@ pub fn install(
     interface: &str,
     local_networks: &[Network],
     resolver: Ipv4Addr,
+    tailscale_exit: bool,
 ) -> io::Result<bool> {
-    match install_policy(interface, local_networks, resolver, true) {
+    match install_policy(interface, local_networks, resolver, tailscale_exit, true) {
         Ok(()) => Ok(true),
         // Packet logging can be supplied by a separate host kernel module.
         Err(error)
@@ -57,7 +67,8 @@ pub fn install(
                 io::ErrorKind::NotFound | io::ErrorKind::Unsupported
             ) =>
         {
-            install_policy(interface, local_networks, resolver, false).map(|()| false)
+            install_policy(interface, local_networks, resolver, tailscale_exit, false)
+                .map(|()| false)
         }
         Err(error) => Err(error),
     }
@@ -67,6 +78,7 @@ fn install_policy(
     interface: &str,
     local_networks: &[Network],
     resolver: Ipv4Addr,
+    tailscale_exit: bool,
     log_dns: bool,
 ) -> io::Result<()> {
     let table = TableMessage {
@@ -150,8 +162,15 @@ fn install_policy(
         vec![VerdictAttribute::Code(Verdict::Other(DROP))],
     ));
     operations.push(allow(CHAIN, tunnel));
+    if tailscale_exit {
+        operations.extend(tailscale_private()?);
+    }
     for protocol in [UDP, TCP] {
         operations.extend(deny_dns(ipv4_port(protocol, DNS_PORT), log_dns));
+    }
+    if tailscale_exit {
+        operations.extend(tailscale_underlay());
+        operations.extend(tailscale_forward(interface)?);
     }
     operations.extend(local_networks.iter().map(|network| allow_network(*network)));
     operations.push(rule(
@@ -170,6 +189,63 @@ fn install_policy(
         }
         result => result,
     }
+}
+
+fn tailscale_private() -> io::Result<Vec<(NfTablesMessage, u16)>> {
+    let path = outgoing_interface(TAILSCALE_INTERFACE)?;
+    let mut expressions = Vec::from(path);
+    expressions.extend(network_destination(TAILNET));
+    Ok(vec![allow(CHAIN, expressions)])
+}
+
+fn tailscale_underlay() -> [(NfTablesMessage, u16); 2] {
+    [TCP, UDP].map(|protocol| {
+        allow(
+            CHAIN,
+            vec![
+                meta(MetaKey::Nfproto),
+                equals(&[IPV4]),
+                meta(MetaKey::SocketUserId),
+                equals(&0_u32.to_ne_bytes()),
+                meta(MetaKey::Mark),
+                masked(&TAILSCALE_MARK_MASK.to_ne_bytes()),
+                equals(&TAILSCALE_BYPASS.to_ne_bytes()),
+                meta(MetaKey::L4Proto),
+                equals(&[protocol]),
+            ],
+        )
+    })
+}
+
+fn tailscale_forward(interface: &str) -> io::Result<[(NfTablesMessage, u16); 3]> {
+    let chain = ChainMessage {
+        attributes: vec![
+            ChainAttribute::Table(TABLE.to_owned()),
+            ChainAttribute::Name(FORWARD_CHAIN.to_owned()),
+            ChainAttribute::Type("filter".to_owned()),
+            ChainAttribute::Hook(vec![
+                Hook::Number(InetHookNumber::Forward.into()),
+                Hook::Priority(0),
+            ]),
+            ChainAttribute::Policy(ACCEPT),
+        ],
+    };
+    let from_tailnet = [
+        meta(MetaKey::Iifname),
+        equals(&interface_name(TAILSCALE_INTERFACE)?),
+    ];
+    let mut through_proton = from_tailnet.to_vec();
+    through_proton.extend([meta(MetaKey::Nfproto), equals(&[IPV4])]);
+    through_proton.extend(outgoing_interface(interface)?);
+    Ok([
+        (NfTablesMessage::NewChain(chain), NLM_F_CREATE | NLM_F_EXCL),
+        allow(FORWARD_CHAIN, through_proton),
+        rule(
+            FORWARD_CHAIN,
+            from_tailnet.to_vec(),
+            vec![VerdictAttribute::Code(Verdict::Other(DROP))],
+        ),
+    ])
 }
 
 fn deny_dns(expressions: Vec<Expressions>, log: bool) -> Vec<(NfTablesMessage, u16)> {
@@ -242,6 +318,10 @@ pub fn authorize(addresses: &[Ipv4Addr]) -> io::Result<()> {
 }
 
 fn outgoing_interface(name: &str) -> io::Result<[Expressions; 2]> {
+    Ok([meta(MetaKey::Oifname), equals(&interface_name(name)?)])
+}
+
+fn interface_name(name: &str) -> io::Result<[u8; 16]> {
     let mut padded = [0; 16]; // Linux IFNAMSIZ, including the terminating NUL.
     if name.len() >= padded.len() {
         return Err(io::Error::new(
@@ -250,29 +330,34 @@ fn outgoing_interface(name: &str) -> io::Result<[Expressions; 2]> {
         ));
     }
     padded[..name.len()].copy_from_slice(name.as_bytes());
-    Ok([meta(MetaKey::Oifname), equals(&padded)])
+    Ok(padded)
 }
 
 fn allow_network(network: Network) -> (NfTablesMessage, u16) {
+    allow(CHAIN, network_destination(network))
+}
+
+fn network_destination(network: Network) -> Vec<Expressions> {
     let mask = u32::MAX
         .checked_shl(32 - u32::from(network.prefix))
         .unwrap_or(0);
-    allow(
-        CHAIN,
-        vec![
-            meta(MetaKey::Nfproto),
-            equals(&[IPV4]),
-            payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
-            Expressions::Bitwise(vec![
-                Bitwise::SourceRegister(Register::Reg1),
-                Bitwise::DestinationRegister(Register::Reg1),
-                Bitwise::Length(4),
-                Bitwise::Mask(DataAttribute::Value(mask.to_be_bytes().to_vec())),
-                Bitwise::Xor(DataAttribute::Value(vec![0; 4])),
-            ]),
-            equals(&network.address.octets()),
-        ],
-    )
+    vec![
+        meta(MetaKey::Nfproto),
+        equals(&[IPV4]),
+        payload(NETWORK_HEADER, IPV4_DESTINATION, 4),
+        masked(&mask.to_be_bytes()),
+        equals(&network.address.octets()),
+    ]
+}
+
+fn masked(mask: &[u8; 4]) -> Expressions {
+    Expressions::Bitwise(vec![
+        Bitwise::SourceRegister(Register::Reg1),
+        Bitwise::DestinationRegister(Register::Reg1),
+        Bitwise::Length(4),
+        Bitwise::Mask(DataAttribute::Value(mask.to_vec())),
+        Bitwise::Xor(DataAttribute::Value(vec![0; 4])),
+    ])
 }
 
 fn ipv4_port(protocol: u8, port: u16) -> Vec<Expressions> {

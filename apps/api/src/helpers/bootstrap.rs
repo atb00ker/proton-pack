@@ -42,6 +42,7 @@ impl ApiContext {
                     TUNNEL_INTERFACE,
                     settings.local_networks.clone(),
                     settings.resolver,
+                    settings.tailscale_exit,
                 )
             })
             .transpose()?;

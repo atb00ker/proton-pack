@@ -27,6 +27,7 @@ pub struct TunnelConfig {
     pub local_networks: Vec<Network>,
     /// Direct DNS for the broker's control connections.
     pub resolver: Ipv4Addr,
+    pub tailscale_exit: bool,
 }
 
 /// Private networks: the LAN that reaches the published API, and Docker's own networks.
@@ -40,6 +41,7 @@ const PROTON_SETTINGS: &[&str] = &[
     "PROTONPACK_LOCAL_NETWORKS",
     "PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS",
     "PROTONPACK_CONTROL_DNS",
+    "PROTONPACK_TAILSCALE_EXIT",
     "PROTONPACK_ADMIN_TOKEN_FILE",
     "PROTON_API_URL",
     "PROTON_APP_VERSION",
@@ -221,6 +223,7 @@ fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
             "PROTONPACK_LOCAL_NETWORKS",
             "PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS",
             "PROTONPACK_CONTROL_DNS",
+            "PROTONPACK_TAILSCALE_EXIT",
         ] {
             if env.contains(name) {
                 parser.reject(name);
@@ -229,6 +232,7 @@ fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
         return None;
     }
     let allow_public = parser.parse_or("PROTONPACK_ALLOW_PUBLIC_LOCAL_NETWORKS", false);
+    let tailscale_exit = parser.parse_or("PROTONPACK_TAILSCALE_EXIT", false);
     let resolver = parser.parse_or("PROTONPACK_CONTROL_DNS", Ipv4Addr::new(9, 9, 9, 9));
     if resolver.is_loopback()
         || resolver.is_unspecified()
@@ -266,6 +270,7 @@ fn tunnel(env: &Env, parser: &mut EnvParser<'_>) -> Option<TunnelConfig> {
         country,
         local_networks,
         resolver,
+        tailscale_exit,
     })
 }
 
@@ -340,6 +345,19 @@ mod tests {
     }
 
     #[test]
+    fn only_accepts_the_tailscale_exit_option_in_tunnel_mode() {
+        let setting = ("PROTONPACK_TAILSCALE_EXIT", "true");
+        let failure = AppConfig::parse(&env(&[setting])).expect_err("requires tunnel mode");
+        assert_eq!(failure.fields, [setting.0]);
+
+        let tunnel = AppConfig::parse(&env(&[("PROTONPACK_TUNNEL", "true"), setting]))
+            .expect("opted in")
+            .tunnel
+            .expect("tunnel mode");
+        assert!(tunnel.tailscale_exit);
+    }
+
+    #[test]
     fn reads_the_tunnel_settings() {
         let config = AppConfig::parse(&env(&[
             ("PROTONPACK_SERVER", "false"),
@@ -351,6 +369,7 @@ mod tests {
         let tunnel = config.tunnel.expect("tunnel");
         assert_eq!(tunnel.country.as_deref(), Some("CH"));
         assert_eq!(tunnel.local_networks.len(), 3);
+        assert!(!tunnel.tailscale_exit);
 
         let config = AppConfig::parse(&env(&[
             ("PROTONPACK_TUNNEL", "true"),

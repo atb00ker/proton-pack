@@ -130,6 +130,17 @@ Check or switch the tunnel with the administrator token.
 
 `state` is `connecting`, `up` or `down`; `error` says why the last attempt failed. A country without servers is refused and the tunnel stays where it was. `{"country":null}` picks the best server anywhere. The choice lasts until the container restarts; `PROTONPACK_COUNTRY` sets the startup country.
 
+## Lab Tailnet Exit
+
+A dedicated deployment can set `PROTONPACK_TAILSCALE_EXIT=true` when a trusted rootful
+`tailscaled` sidecar shares the network namespace. The underlay allows only its marked IPv4 TCP
+and UDP sockets, with direct DNS still blocked. Its IPv4 tailnet replies use `tailscale0`.
+Forwarded exit traffic from that device can leave only through the Proton interface.
+Point the sidecar's public DNS at `10.2.0.1` through WireGuard before advertising the exit.
+
+Keep this option off for container workloads. Both the broker and a Tailscale sidecar with
+`NET_ADMIN` have control of the shared network namespace.
+
 ## Health Checks
 
 Probe the server from the host, or run the built-in check in the container. The runtime image has no shell or HTTP client.
