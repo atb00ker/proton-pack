@@ -1,0 +1,537 @@
+//! Own the desktop's WireGuard device, policy routing, DNS link and output guard.
+
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use defguard_wireguard_rs::key::Key;
+use defguard_wireguard_rs::net::IpAddrMask;
+use defguard_wireguard_rs::peer::Peer;
+use defguard_wireguard_rs::{InterfaceConfiguration, Kernel, WGApi, WireguardInterfaceApi};
+
+use proton_pack_contracts::SignedPeerPayload;
+use proton_pack_core::BoxError;
+use serde::Deserialize;
+
+use crate::broker;
+
+const DEVICE: &str = "protonpack0";
+const OWNER: &str = "proton-pack desktop";
+const TABLE: &str = "51821";
+const MARK: &str = "0x50500002";
+const PROTOCOL: &str = "240";
+const NFT_TABLE: &str = "proton_pack_desktop";
+const LOCAL: &[(u32, (Ipv4Addr, u8))] = &[
+    (5294, (Ipv4Addr::new(10, 0, 0, 0), 8)),
+    (5296, (Ipv4Addr::new(172, 16, 0, 0), 12)),
+    (5298, (Ipv4Addr::new(192, 168, 0, 0), 16)),
+    (5300, (Ipv4Addr::new(169, 254, 0, 0), 16)),
+];
+
+pub struct Network {
+    pub broker: SocketAddrV4,
+}
+
+impl Network {
+    pub fn enable(&self) -> Result<(), BoxError> {
+        check_route_table()?;
+        reconcile_rules(Some(*self.broker.ip()), false)?;
+        if let Err(error) = self.hold() {
+            self.off()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn hold(&self) -> Result<(), BoxError> {
+        Self::guard(Some(self.broker), None)?;
+        check_route_table()?;
+        reconcile_rules(Some(*self.broker.ip()), true)
+    }
+
+    pub fn hold_before_config() -> Result<(), BoxError> {
+        Self::guard(None, None)
+    }
+
+    pub fn refresh(&self, grant: &SignedPeerPayload) -> Result<(), BoxError> {
+        Self::guard(Some(self.broker), Some(grant))
+    }
+
+    pub fn connect(&self, private_key: &Key, grant: &SignedPeerPayload) -> Result<(), BoxError> {
+        Self::guard(Some(self.broker), None)?;
+        check_route_table()?;
+        reconcile_rules(Some(*self.broker.ip()), true)?;
+        if !owned_link()? {
+            run("ip", &["link", "add", DEVICE, "type", "wireguard"])?;
+            run("ip", &["link", "set", "dev", DEVICE, "alias", OWNER])?;
+        }
+        let api = WGApi::<Kernel>::new(DEVICE.to_owned())?;
+        let mut peer = Peer::new(Key::try_from(grant.data.server_public_key.as_str())?);
+        peer.endpoint = Some(grant.data.endpoint.parse()?);
+        peer.allowed_ips = vec![IpAddrMask::new(Ipv4Addr::UNSPECIFIED.into(), 0)];
+        peer.persistent_keepalive_interval = Some(25);
+        let mark = u32::from_str_radix(MARK.trim_start_matches("0x"), 16)?;
+        api.configure_interface(&InterfaceConfiguration {
+            name: DEVICE.to_owned(),
+            prvkey: private_key.to_string(),
+            addresses: vec![grant.data.address.parse()?],
+            port: 0,
+            peers: vec![peer],
+            mtu: Some(1420),
+            fwmark: Some(mark),
+        })?;
+        run("ip", &["link", "set", "dev", DEVICE, "up"])?;
+        run(
+            "ip",
+            &[
+                "-4", "route", "replace", "default", "dev", DEVICE, "table", TABLE, "proto",
+                PROTOCOL,
+            ],
+        )?;
+        run("resolvectl", &["dns", DEVICE, &grant.data.dns])?;
+        run("resolvectl", &["domain", DEVICE, "~."])?;
+        Self::guard(Some(self.broker), Some(grant))
+    }
+
+    pub fn off(&self) -> Result<(), BoxError> {
+        let had_guard = owned_table()?.is_some();
+        reconcile_rules(None, true)?;
+        if owned_link()? {
+            check_route_table()?;
+            run("ip", &["link", "delete", "dev", DEVICE])?;
+        }
+        if had_guard {
+            run("nft", &["delete", "table", "inet", NFT_TABLE])?;
+        }
+        Ok(())
+    }
+
+    pub fn up(&self, grant: &SignedPeerPayload) -> bool {
+        if broker::now() >= grant.certificate_expires_at
+            || owned_table().ok().flatten().is_none_or(|rules| {
+                !rules.contains("meta time <") || !rules.contains("policy drop")
+            })
+        {
+            return false;
+        }
+        run("ip", &["-4", "route", "get", "192.0.2.255"]).is_ok_and(|route| {
+            let mut fields = route.split_whitespace();
+            fields.any(|field| field == "dev") && fields.next() == Some(DEVICE)
+        }) && Self::recent_handshake(grant)
+    }
+
+    fn recent_handshake(grant: &SignedPeerPayload) -> bool {
+        let Ok(peer) = Key::try_from(grant.data.server_public_key.as_str()) else {
+            return false;
+        };
+        let Ok(api) = WGApi::<Kernel>::new(DEVICE.to_owned()) else {
+            return false;
+        };
+        api.read_interface_data().is_ok_and(|host| {
+            host.peers
+                .get(&peer)
+                .and_then(|peer| peer.last_handshake)
+                .and_then(|time| SystemTime::now().duration_since(time).ok())
+                .is_some_and(|elapsed| elapsed < Duration::from_secs(180))
+        })
+    }
+
+    fn guard(
+        broker: Option<SocketAddrV4>,
+        grant: Option<&SignedPeerPayload>,
+    ) -> Result<(), BoxError> {
+        let mut rules = String::new();
+        if owned_table()?.is_some() {
+            rules += &format!("delete table inet {NFT_TABLE}\n");
+        }
+        rules += &format!(
+            "table inet {NFT_TABLE} {{\n comment \"Proton Pack desktop guard v1\"\n\
+                  chain output {{ type filter hook output priority filter; policy drop;\n\
+                  oifname \"lo\" accept\n\
+                  meta skuid 0 ip protocol udp udp sport 68 udp dport 67 accept\n"
+        );
+        if let Some(broker) = broker {
+            rules += &format!(
+                "meta skuid 0 ip daddr {} tcp dport {} accept\n",
+                broker.ip(),
+                broker.port()
+            );
+        }
+        if let Some(grant) = grant {
+            let deadline = run(
+                "date",
+                &[
+                    "-u",
+                    "-d",
+                    &format!("@{}", grant.certificate_expires_at),
+                    "+%Y-%m-%d %H:%M:%S",
+                ],
+            )?;
+            let expiry = deadline.trim();
+            let endpoint = grant.data.endpoint.parse::<SocketAddrV4>()?;
+            rules += &format!(
+                "meta nfproto ipv4 oifname \"{DEVICE}\" meta time < \"{expiry}\" accept\n\
+                 meta mark {MARK} ip daddr {} udp dport {} meta time < \"{expiry}\" accept\n",
+                endpoint.ip(),
+                endpoint.port(),
+            );
+        }
+        rules += "oifname \"tailscale0\" ip daddr 100.100.100.100 udp dport 53 accept\n\
+                  oifname \"tailscale0\" ip daddr 100.100.100.100 tcp dport 53 accept\n\
+                  udp dport 53 drop\n\
+                  tcp dport 53 drop\n\
+                  ip daddr 10.2.0.1 drop\n\
+                  meta skuid 0 meta nfproto ipv4 meta mark & 0x00ff0000 == 0x00080000 meta l4proto { tcp, udp } accept\n\
+                  oifname \"tailscale0\" ip daddr 100.64.0.0/10 accept\n\
+                  oifname \"tailscale0\" ip6 daddr fd7a:115c:a1e0::/48 accept\n";
+        for route in direct_routes("-4")? {
+            rules += &format!(
+                "oifname \"{}\" ip daddr {} accept\n",
+                route.device, route.destination
+            );
+        }
+        for route in direct_routes("-6")? {
+            rules += &format!(
+                "oifname \"{}\" ip6 daddr {} accept\n\
+                 oifname \"{}\" ip6 daddr ff02::/16 ip6 hoplimit 255 icmpv6 type \
+                 {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert }} accept\n",
+                route.device, route.destination, route.device
+            );
+        }
+        rules += "}\n}\n";
+        let mut child = Command::new("timeout")
+            .args(["-k", "1s", "5s", "nft", "-f", "-"])
+            .env("TZ", "UTC0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or("Could not send rules to nft.")?;
+        input.write_all(rules.as_bytes())?;
+        drop(input);
+        let result = child.wait_with_output()?;
+        if !result.status.success() {
+            return Err(format!(
+                "The output guard could not be installed: {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn owned_table() -> Result<Option<String>, BoxError> {
+    let list = run("nft", &["list", "tables"])?;
+    if !list
+        .lines()
+        .any(|line| line.trim() == format!("table inet {NFT_TABLE}"))
+    {
+        return Ok(None);
+    }
+    let table = run("nft", &["list", "table", "inet", NFT_TABLE])?;
+    if !table.contains("comment \"Proton Pack desktop guard v1\"") {
+        return Err("The nftables table name reserved for Proton Pack is already in use.".into());
+    }
+    Ok(Some(table))
+}
+
+#[derive(Deserialize)]
+struct DirectRoute {
+    #[serde(rename = "dst")]
+    destination: String,
+    #[serde(rename = "dev")]
+    device: String,
+    gateway: Option<IpAddr>,
+}
+
+fn direct_routes(family: &str) -> Result<Vec<DirectRoute>, BoxError> {
+    let mut args = vec!["-j", family, "route", "show", "table", "main"];
+    if family == "-4" {
+        args.extend(["scope", "link"]);
+    }
+    let routes = run("ip", &args)?;
+    let routes: Vec<DirectRoute> = serde_json::from_str(&routes)?;
+    Ok(routes
+        .into_iter()
+        .filter(|route| {
+            if route.gateway.is_some()
+                || route.device == DEVICE
+                || !route
+                    .device
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            {
+                return false;
+            }
+            let (address, prefix) = route.destination.split_once('/').unwrap_or((
+                &route.destination,
+                if family == "-4" { "32" } else { "128" },
+            ));
+            let Ok(prefix) = prefix.parse::<u8>() else {
+                return false;
+            };
+            match address.parse::<IpAddr>() {
+                Ok(IpAddr::V4(address)) if family == "-4" => match address.octets() {
+                    [10, ..] => (8..=32).contains(&prefix),
+                    [172, second, ..] if (16..=31).contains(&second) => (12..=32).contains(&prefix),
+                    [192, 168, ..] | [169, 254, ..] => (16..=32).contains(&prefix),
+                    _ => false,
+                },
+                Ok(IpAddr::V6(address)) if family == "-6" => {
+                    (address.is_unique_local() && (7..=128).contains(&prefix))
+                        || (address.is_unicast_link_local() && (10..=128).contains(&prefix))
+                }
+                _ => false,
+            }
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct Link {
+    ifname: String,
+    ifalias: Option<String>,
+}
+
+fn owned_link() -> Result<bool, BoxError> {
+    let output = run("ip", &["-j", "link", "show"])?;
+    match serde_json::from_str::<Vec<Link>>(&output)?
+        .into_iter()
+        .find(|link| link.ifname == DEVICE)
+    {
+        Some(link) if link.ifalias.as_deref() == Some(OWNER) => Ok(true),
+        Some(_) => Err("The WireGuard interface name is already in use.".into()),
+        None => Ok(false),
+    }
+}
+
+#[derive(Deserialize)]
+struct Route {
+    table: Option<String>,
+    dst: String,
+    dev: Option<String>,
+    protocol: Option<String>,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+fn check_route_table() -> Result<(), BoxError> {
+    let output = run(
+        "ip",
+        &["-j", "-N", "-d", "-4", "route", "show", "table", "all"],
+    )?;
+    let routes: Vec<Route> = serde_json::from_str(&output)?;
+    let mut reserved = routes
+        .iter()
+        .filter(|route| route.table.as_deref() == Some(TABLE));
+    if let Some(route) = reserved.next()
+        && (reserved.next().is_some()
+            || route.dst != "default"
+            || !matches!(route.kind.as_str(), "1" | "unicast")
+            || route.protocol.as_deref() != Some(PROTOCOL)
+            || route.dev.as_deref() != Some(DEVICE)
+            || !owned_link()?)
+    {
+        return Err("The routing table reserved for Proton Pack is already in use.".into());
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Rule {
+    priority: u32,
+    protocol: Option<String>,
+    iif: Option<String>,
+    src: Option<String>,
+    dst: Option<String>,
+    dstlen: Option<u8>,
+    table: Option<String>,
+    action: Option<String>,
+    fwmark: Option<String>,
+    suppress_prefixlen: Option<u8>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+struct RuleSpec {
+    priority: u32,
+    destination: Option<(Ipv4Addr, u8)>,
+    table: Option<&'static str>,
+    mark: Option<&'static str>,
+    suppress_default: bool,
+}
+
+impl RuleSpec {
+    fn accepts(&self, rule: &Rule) -> bool {
+        let destination_matches = match (self.destination, rule.dst.as_deref()) {
+            (None, None) => self.priority != 5291,
+            (_, Some(address)) if self.priority == 5291 => {
+                address.parse::<Ipv4Addr>().is_ok() && rule.dstlen.unwrap_or(32) == 32
+            }
+            (Some((expected, prefix)), Some(address)) => {
+                address.parse::<Ipv4Addr>() == Ok(expected) && rule.dstlen.unwrap_or(32) == prefix
+            }
+            _ => false,
+        };
+        rule.protocol.as_deref() == Some(PROTOCOL)
+            && rule.iif.as_deref() == Some("lo")
+            && rule.src.as_deref() == Some("all")
+            && destination_matches
+            && rule.table.as_deref() == self.table
+            && match rule.action.as_deref() {
+                None => self.table.is_some(),
+                Some("7" | "unreachable") => self.table.is_none(),
+                _ => false,
+            }
+            && rule.fwmark.as_deref() == self.mark
+            && rule.suppress_prefixlen == self.suppress_default.then_some(0)
+            && rule.extra.is_empty()
+    }
+
+    fn change(&self, operation: &str, rule: Option<&Rule>) -> Result<(), BoxError> {
+        let priority = self.priority.to_string();
+        let mut args = vec!["-4", "rule", operation, "pref", &priority, "iif", "lo"];
+        let destination = if let Some(rule) = rule {
+            rule.dst
+                .as_ref()
+                .map(|dst| format!("{dst}/{}", rule.dstlen.unwrap_or(32)))
+        } else {
+            self.destination
+                .map(|(dst, prefix)| format!("{dst}/{prefix}"))
+        };
+        if let Some(destination) = &destination {
+            args.extend(["to", destination]);
+        }
+        if let Some(mark) = self.mark {
+            args.extend(["fwmark", mark]);
+        }
+        if let Some(table) = self.table {
+            args.extend(["lookup", table]);
+        } else {
+            args.push("unreachable");
+        }
+        if self.suppress_default {
+            args.extend(["suppress_prefixlength", "0"]);
+        }
+        args.extend(["protocol", PROTOCOL]);
+        run("ip", &args)?;
+        Ok(())
+    }
+}
+
+fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError> {
+    let output = run("ip", &["-j", "-N", "-d", "-4", "rule", "show"])?;
+    let rules: Vec<Rule> = serde_json::from_str(&output)?;
+    let main = Some("254"); // RT_TABLE_MAIN in numeric iproute2 output.
+    let dns = Some((Ipv4Addr::new(10, 2, 0, 1), 32));
+    let mut specifications = vec![
+        RuleSpec {
+            priority: 5290,
+            destination: None,
+            table: main,
+            mark: Some(MARK),
+            suppress_default: false,
+        },
+        RuleSpec {
+            priority: 5291,
+            destination: broker.map(|address| (address, 32)),
+            table: main,
+            mark: None,
+            suppress_default: false,
+        },
+        RuleSpec {
+            priority: 5292,
+            destination: dns,
+            table: Some(TABLE),
+            mark: None,
+            suppress_default: false,
+        },
+        RuleSpec {
+            priority: 5293,
+            destination: dns,
+            table: None,
+            mark: None,
+            suppress_default: false,
+        },
+    ];
+    for &(priority, network) in LOCAL {
+        for (offset, table) in [(0, main), (1, None)] {
+            specifications.push(RuleSpec {
+                priority: priority + offset,
+                destination: Some(network),
+                table,
+                mark: None,
+                suppress_default: offset == 0,
+            });
+        }
+    }
+    for (priority, table) in [(5302, Some(TABLE)), (5303, None)] {
+        specifications.push(RuleSpec {
+            priority,
+            destination: None,
+            table,
+            mark: None,
+            suppress_default: false,
+        });
+    }
+    let mut present = Vec::new();
+    for spec in &specifications {
+        let mut at_priority = rules.iter().filter(|rule| rule.priority == spec.priority);
+        let first = at_priority.next();
+        if broker.is_some()
+            && let Some(rule) = first
+            && (!spec.accepts(rule) || at_priority.next().is_some())
+        {
+            return Err("A routing priority reserved for Proton Pack is already in use.".into());
+        }
+        // While turning off, remove only a single exact owned rule per reserved priority.
+        if broker.is_none() {
+            let mut matching = first
+                .into_iter()
+                .chain(at_priority)
+                .filter(|rule| spec.accepts(rule));
+            let exact = matching.next();
+            if matching.next().is_some() {
+                return Err("There are duplicate Proton Pack routing rules.".into());
+            }
+            present.push(exact);
+        } else {
+            present.push(first);
+        }
+    }
+    if !apply {
+        return Ok(());
+    }
+    for (spec, rule) in specifications.iter().zip(present) {
+        let current_broker = rule
+            .and_then(|rule| rule.dst.as_deref())
+            .and_then(|dst| dst.parse().ok());
+        let replace = broker.is_some() && spec.priority == 5291 && current_broker != broker;
+        if let Some(rule) = rule
+            && (broker.is_none() || replace)
+        {
+            spec.change("del", Some(rule))?;
+        }
+        if broker.is_some() && (rule.is_none() || replace) {
+            spec.change("add", None)?;
+        }
+    }
+    Ok(())
+}
+
+fn run(name: &str, args: &[&str]) -> Result<String, BoxError> {
+    let output = Command::new("timeout")
+        .args(["-k", "1s", "5s", name])
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "{name} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}

@@ -46,6 +46,7 @@ The `vpn` domain owns sessions, catalog, clients and peers. The `tunnel` domain 
 | Part | Purpose and reason to exist | May depend on in the workspace |
 | --- | --- | --- |
 | `apps/api` | The `server` program, composition root, routes, operator commands and upkeep job | All packages |
+| `apps/desktop` | Linux host service, WireGuard setup and local CLI | `core`, `contracts`, `state` |
 | `apps/openwrt` | Router package in shell, another runtime and toolchain | None |
 | `packages/core` | Entities, services and ports | None |
 | `packages/contracts` | API shapes and OpenAPI schemas | None |
@@ -55,7 +56,9 @@ The `vpn` domain owns sessions, catalog, clients and peers. The `tunnel` domain 
 | `packages/middleware` | Headers, errors, request ids, deadlines and request logs | `core`, `contracts` |
 | `packages/logger` | Log subscriber | `core` |
 
-Planned, proposed only, [#81](https://github.com/atb00ker/proton-pack/issues/81). A Linux desktop client reuses the router's flow and offers on, off, country and status on the command line and through a local connection. Its shape waits for the [open questions](IDEA.md#open-questions).
+The [Linux desktop service](../apps/desktop/README.md) reuses the broker enrollment and signed
+peer protocol. It manages a dedicated WireGuard interface, routing table and nftables guard.
+The local Unix socket reports whether Proton is enabled and provides connection and country controls.
 
 ## Data
 
