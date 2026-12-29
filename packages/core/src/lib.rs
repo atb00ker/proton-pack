@@ -15,8 +15,8 @@ pub use crate::domains::tunnel::{
     TunnelKey, TunnelKeyStore, TunnelService, TunnelState, TunnelStatus,
 };
 pub use crate::domains::vpn::{
-    CERTIFICATE_RENEWAL_SECONDS, Catalog, Client, ClientStore, Country, Endpoint, Peer, Server,
-    SessionState, Status, TUNNEL_ADDRESS, TUNNEL_DNS, VpnProvider, VpnService, hash_token,
+    CERTIFICATE_RENEWAL_SECONDS, Catalog, Client, ClientStore, Country, Endpoint, Peer, PeerGrant,
+    Server, SessionState, Status, TUNNEL_ADDRESS, TUNNEL_DNS, VpnProvider, VpnService, hash_token,
 };
 // Ports (interfaces implemented by adapters in other crates)
 pub use crate::ports::logger::LogLevel;

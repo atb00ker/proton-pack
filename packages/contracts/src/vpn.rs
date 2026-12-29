@@ -49,12 +49,26 @@ pub struct PeerResponse {
     pub dns: String,
 }
 
+/// The exact payload signed by the broker for one peer request.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedPeerPayload {
+    pub nonce: String,
+    pub client: String,
+    pub requested_country: Option<String>,
+    /// The WireGuard public key registered with this broker for the client.
+    pub client_public_key: String,
+    /// Unix seconds at which the Proton certificate used for this grant expires.
+    pub certificate_expires_at: i64,
+    pub data: PeerResponse,
+}
+
 /// `GET /v1/peer`: use the peer from the verified signed payload.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedPeerResponse {
     pub data: PeerResponse,
-    /// Exact signed UTF-8 JSON text with nonce, client, requestedCountry and data.
+    /// Exact signed UTF-8 JSON of a `SignedPeerPayload`. Verify before decoding.
     pub signed_payload: String,
     /// Standard base64 of the usign signature with the Ed25519 algorithm and broker key ID.
     pub signature: String,

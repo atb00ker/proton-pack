@@ -57,3 +57,11 @@ Routes registered with `routes!` share one handler function per path and method,
 ## Health Routes (Reference)
 
 See [`apps/api/src/routes/health.rs`](../apps/api/src/routes/health.rs) for the current example using `HealthResponse` and `RootResponse` from `proton-pack-contracts`.
+
+## Signed Peer Grants
+
+`GET /v1/peer` returns the existing peer envelope. Verify the signature over the exact
+`signedPayload` bytes using the pinned broker key before trusting the peer. The signed
+document includes the request nonce, client name, requested country, registered WireGuard public
+key and certificate expiry in Unix seconds. A client enforcing an expiry must use the signed
+expiry and key, and reject a grant whose challenge, client, key, country or deadline does not match.

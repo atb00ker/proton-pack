@@ -45,7 +45,8 @@ esac
 [ ! -f "$FAKE/wrong-country" ] || country=GB
 [ ! -f "$FAKE/wrong-client" ] || client=another-router
 payload=$(tail -n +2 "$answer" | jq -c --arg nonce "$nonce" --arg client "$client" --arg country "$country" \
-	'{nonce:$nonce, client:$client, requestedCountry:($country | if . == "" then null else . end), data:.data}')
+	'{nonce:$nonce, client:$client, requestedCountry:($country | if . == "" then null else . end),
+	  clientPublicKey:"fixture-key", certificateExpiresAt:4102444800, data:.data}')
 signature=$(printf '%s' "$payload" | sha256sum | cut -d ' ' -f 1)
 [ ! -f "$FAKE/wrong-signature" ] || signature=wrong
 jq -n --arg payload "$payload" --arg signature "$signature" \
