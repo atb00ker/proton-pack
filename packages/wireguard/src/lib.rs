@@ -16,7 +16,6 @@ use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
-use defguard_wireguard_rs::error::WireguardInterfaceError;
 use defguard_wireguard_rs::key::Key;
 use defguard_wireguard_rs::net::IpAddrMask;
 use defguard_wireguard_rs::peer::Peer as WireguardPeer;
@@ -29,9 +28,10 @@ use crate::routes::Via;
 /// Keeps NAT mappings and the handshake schedule alive while the tunnel is idle.
 const KEEPALIVE_SECONDS: u16 = 25;
 const MTU: u32 = 1420;
+const TUNNEL_MARK: u32 = 51820;
 const SRC_VALID_MARK: &str = "/proc/sys/net/ipv4/conf/all/src_valid_mark";
 
-/// Mark for the broker's own Proton API and resolver sockets. WireGuard chooses its own mark.
+/// Mark for the broker's own Proton API and resolver sockets.
 pub const CONTROL_MARK: u32 = 0x5050_0001;
 
 pub fn authorize_proton_addresses(addresses: &[Ipv4Addr]) -> std::io::Result<()> {
@@ -54,9 +54,16 @@ pub struct KernelTunnel {
 impl KernelTunnel {
     /// `local_networks` keep reaching the container directly (the LAN that publishes the API);
     /// everything else goes through the tunnel.
-    pub fn new(name: &str, local_networks: Vec<Network>, resolver: Ipv4Addr) -> DomainResult<Self> {
-        let logs_dns_denials = firewall::install(name, &local_networks, resolver)
-            .map_err(|error| DomainError::internal("wireguard.firewall.configure.failed", error))?;
+    pub fn new(
+        name: &str,
+        local_networks: Vec<Network>,
+        resolver: Ipv4Addr,
+        tailscale_exit: bool,
+    ) -> DomainResult<Self> {
+        let logs_dns_denials = firewall::install(name, &local_networks, resolver, tailscale_exit)
+            .map_err(|error| {
+            DomainError::internal("wireguard.firewall.configure.failed", error)
+        })?;
         routes::control_egress(CONTROL_MARK)
             .map_err(|error| DomainError::internal("wireguard.routes.control.failed", error))?;
         Ok(Self {
@@ -91,7 +98,7 @@ impl KernelTunnel {
             port: 0,
             peers: vec![peer.clone()],
             mtu: Some(MTU),
-            fwmark: None,
+            fwmark: Some(TUNNEL_MARK),
         })
         .map_err(|error| DomainError::internal("wireguard.interface.configure.failed", error))?;
 
@@ -109,12 +116,14 @@ impl KernelTunnel {
         routes::add(dns, &Via::Device(index))
             .map_err(|error| DomainError::internal("wireguard.routes.dns.failed", error))?;
 
-        match api.configure_peer_routing(std::slice::from_ref(peer)) {
-            Err(error) if !only_mark_failed(&error, src_valid_mark_set()) => Err(
-                DomainError::internal("wireguard.routes.default.failed", error),
-            ),
-            _ => Ok(api),
+        routes::tunnel_egress(TUNNEL_MARK, index)
+            .map_err(|error| DomainError::internal("wireguard.routes.default.failed", error))?;
+        // Engines can set this sysctl before starting the container and make it read-only.
+        if !fs::read_to_string(SRC_VALID_MARK).is_ok_and(|value| value.trim() == "1") {
+            fs::write(SRC_VALID_MARK, "1")
+                .map_err(|error| DomainError::internal("wireguard.routes.mark.failed", error))?;
         }
+        Ok(api)
     }
 }
 
@@ -228,32 +237,4 @@ fn wireguard_peer(peer: &Peer) -> DomainResult<WireguardPeer> {
     wireguard_peer.persistent_keepalive_interval = Some(KEEPALIVE_SECONDS);
     wireguard_peer.allowed_ips = vec![IpAddrMask::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)];
     Ok(wireguard_peer)
-}
-
-/// True when every route and rule is in place and only the last step failed: the library writes
-/// `src_valid_mark`, which a container can only read; Docker sets it through `sysctls`. Routes and
-/// rules fail with a netlink error, and without them traffic would leave around the tunnel.
-fn only_mark_failed(error: &WireguardInterfaceError, mark_set: bool) -> bool {
-    mark_set && matches!(error, WireguardInterfaceError::IoError(_))
-}
-
-fn src_valid_mark_set() -> bool {
-    fs::read_to_string(SRC_VALID_MARK).is_ok_and(|value| value.trim() == "1")
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io;
-
-    use super::*;
-
-    #[test]
-    fn only_the_read_only_mark_is_forgiven() {
-        let mark = WireguardInterfaceError::IoError(io::ErrorKind::ReadOnlyFilesystem.into());
-        assert!(only_mark_failed(&mark, true));
-        assert!(!only_mark_failed(&mark, false));
-
-        let rule = WireguardInterfaceError::NetlinkError("Failed to add rule".to_owned());
-        assert!(!only_mark_failed(&rule, true));
-    }
 }

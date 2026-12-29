@@ -11,7 +11,7 @@ use netlink_packet_core::{
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
-use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleHeader, RuleMessage};
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleHeader, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::constants::NETLINK_ROUTE;
 use netlink_sys::{Socket, SocketAddr};
@@ -66,11 +66,15 @@ pub fn interface_index(name: &str) -> io::Result<u32> {
 
 /// Adds a route in the main table; an identical existing route is kept.
 pub fn add(network: Network, via: &Via) -> io::Result<()> {
+    add_route(network, via, u32::from(RouteHeader::RT_TABLE_MAIN))
+}
+
+fn add_route(network: Network, via: &Via, table: u32) -> io::Result<()> {
     let mut message = RouteMessage::default();
     message.header = RouteHeader {
         address_family: AddressFamily::Inet,
         destination_prefix_length: network.prefix,
-        table: RouteHeader::RT_TABLE_MAIN,
+        table: u8::try_from(table).unwrap_or_default(),
         scope: match via {
             Via::Gateway(_) => RouteScope::Universe,
             Via::Device(_) => RouteScope::Link,
@@ -79,6 +83,9 @@ pub fn add(network: Network, via: &Via) -> io::Result<()> {
         protocol: RouteProtocol::Boot,
         ..Default::default()
     };
+    if table > u32::from(u8::MAX) {
+        message.attributes.push(RouteAttribute::Table(table));
+    }
     message
         .attributes
         .push(RouteAttribute::Destination(RouteAddress::Inet(
@@ -96,18 +103,57 @@ pub fn add(network: Network, via: &Via) -> io::Result<()> {
 
 /// The control connection must use the main table before the WireGuard default rule.
 pub fn control_egress(mark: u32) -> io::Result<()> {
+    rule(
+        u32::from(RouteHeader::RT_TABLE_MAIN),
+        100,
+        RuleFlags::empty(),
+        vec![RuleAttribute::FwMark(mark), RuleAttribute::FwMask(u32::MAX)],
+    )
+}
+
+/// Use explicit priorities after Tailscale's rules and before the ordinary main table.
+pub fn tunnel_egress(mark: u32, interface_index: u32) -> io::Result<()> {
+    add_route(
+        Network {
+            address: Ipv4Addr::UNSPECIFIED,
+            prefix: 0,
+        },
+        &Via::Device(interface_index),
+        mark,
+    )?;
+    rule(
+        u32::from(RouteHeader::RT_TABLE_MAIN),
+        32764,
+        RuleFlags::empty(),
+        vec![RuleAttribute::SuppressPrefixLen(0)],
+    )?;
+    rule(
+        mark,
+        32765,
+        RuleFlags::Invert,
+        vec![RuleAttribute::FwMark(mark), RuleAttribute::FwMask(u32::MAX)],
+    )
+}
+
+fn rule(
+    table: u32,
+    priority: u32,
+    flags: RuleFlags,
+    attributes: Vec<RuleAttribute>,
+) -> io::Result<()> {
     let mut message = RuleMessage::default();
     message.header = RuleHeader {
         family: AddressFamily::Inet,
-        table: RouteHeader::RT_TABLE_MAIN,
+        table: u8::try_from(table).unwrap_or_default(),
         action: RuleAction::ToTable,
+        flags,
         ..RuleHeader::default()
     };
-    message.attributes = vec![
-        RuleAttribute::Priority(100),
-        RuleAttribute::FwMark(mark),
-        RuleAttribute::FwMask(u32::MAX),
-    ];
+    message.attributes = attributes;
+    message.attributes.push(RuleAttribute::Priority(priority));
+    if table > u32::from(u8::MAX) {
+        message.attributes.push(RuleAttribute::Table(table));
+    }
     match request(RouteNetlinkMessage::NewRule(message)) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         result => result,
