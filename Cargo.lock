@@ -2292,6 +2292,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "proton-pack-desktop"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "defguard_wireguard_rs",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "proton-pack-contracts",
+ "proton-pack-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "proton-pack-logger"
 version = "0.0.0"
 dependencies = [

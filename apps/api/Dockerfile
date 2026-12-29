@@ -7,6 +7,7 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
 COPY apps/api/ apps/api/
+COPY apps/desktop/ apps/desktop/
 COPY packages/ packages/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
