@@ -4,6 +4,7 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
+use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use proton_pack_contracts::{
     CountryResponse, DetailsResponse, ErrorResponse, ListResponse, PeerQuery, PeerResponse,
@@ -68,7 +69,12 @@ pub async fn register(
     params(("name" = String, Path, description = "Client name")),
     security(("admin" = [])),
     responses(
-        (status = NO_CONTENT, description = "Removed"),
+        (
+            status = NO_CONTENT,
+            description = "Local registration removed. Previously issued Proton certificates may remain valid.",
+            headers(("Proton-Certificate-Status" = String, description = "may-remain-valid")
+            )
+        ),
         (status = BAD_REQUEST, description = "Malformed name", body = ErrorResponse),
         (status = UNAUTHORIZED, description = "Missing or wrong administrator token", body = ErrorResponse),
         (status = NOT_FOUND, description = "No such client", body = ErrorResponse)
@@ -77,10 +83,13 @@ pub async fn register(
 pub async fn remove(
     State(state): State<AppState>,
     PathParams(name): PathParams<String>,
-) -> Result<StatusCode, HttpError> {
+) -> Result<impl IntoResponse, HttpError> {
     state.vpn.remove(&name)?;
     tracing::info!(client = name, "api.clients.removed");
-    Ok(StatusCode::NO_CONTENT)
+    Ok((
+        StatusCode::NO_CONTENT,
+        [("proton-certificate-status", "may-remain-valid")],
+    ))
 }
 
 #[utoipa::path(
@@ -451,6 +460,10 @@ mod tests {
         )
         .await;
         assert_eq!(response.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            response.headers["proton-certificate-status"],
+            "may-remain-valid"
+        );
         let response = call(app, "GET", "/v1/status", Some(&token), None).await;
         assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     }

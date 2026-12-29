@@ -54,7 +54,7 @@ The answer shows the client token once. The server keeps only its SHA-256 hash. 
 
 ## Removing a Client and Restoring State
 
-`DELETE /v1/clients/<name>` with the administrator token removes the local registration immediately. The client token can no longer request peers from this broker. Proton may still accept the WireGuard key until its last issued certificate expires. The broker requests certificates with a lifetime of one year and sends no revocation request when removing a client.
+`DELETE /v1/clients/<name>` with the administrator token removes the local registration immediately. The client token can no longer request peers from this broker. The response is `204 No Content` with `Proton-Certificate-Status: may-remain-valid`. Proton may still accept the WireGuard key until its last issued certificate expires. The broker requests certificates with a lifetime of one year and sends no revocation request when removing a client.
 
 A state-volume backup can restore old client tokens, a Proton session, and the tunnel's WireGuard key. Restore the volume with the broker stopped and keep the API restricted to trusted administrators during recovery. Remove registrations that should have stayed deleted and sign in again before putting the broker back into service. A restored session or key you believe was exposed needs to be handled at Proton as well.
 
