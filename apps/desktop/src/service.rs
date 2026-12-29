@@ -1,0 +1,325 @@
+//! Permissioned local control for the Linux client.
+
+use std::io;
+use std::net::SocketAddrV4;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use defguard_wireguard_rs::key::Key;
+use proton_pack_contracts::SignedPeerPayload;
+use proton_pack_core::BoxError;
+use proton_pack_state::write_private;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::broker::{Broker, now};
+use crate::network::Network;
+
+pub const SOCKET: &str = "/run/proton-pack/control.sock";
+pub const STATE: &str = "/var/lib/proton-pack-desktop/state.json";
+const MAX_REQUEST: u64 = 4096;
+const MAX_RESPONSE: u64 = 65536;
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Desired {
+    enabled: bool,
+    country: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Request {
+    On,
+    Off,
+    Country { country: Option<String> },
+    Countries,
+    Status,
+}
+
+struct Desktop {
+    desired: Desired,
+    stored: PathBuf,
+    key: Key,
+    broker: Broker,
+    network: Network,
+    grant: Option<SignedPeerPayload>,
+    failure: Option<String>,
+    last_attempt: i64,
+}
+
+impl Desktop {
+    fn new(
+        broker: Broker,
+        key: Key,
+        address: SocketAddrV4,
+        stored: PathBuf,
+    ) -> Result<Self, BoxError> {
+        let desired: Desired = match std::fs::read(&stored) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Desired::default(),
+            Err(error) => return Err(error.into()),
+        };
+        let network = Network { broker: address };
+        if desired.enabled {
+            network.hold()?;
+        } else {
+            network.off()?;
+        }
+        Ok(Self {
+            desired,
+            stored,
+            key,
+            broker,
+            network,
+            grant: None,
+            failure: None,
+            last_attempt: 0,
+        })
+    }
+
+    fn set_desired(&mut self, desired: Desired) -> Result<(), BoxError> {
+        write_private(&self.stored, &serde_json::to_vec(&desired)?)?;
+        self.desired = desired;
+        Ok(())
+    }
+
+    async fn attempt(&mut self, current: i64) {
+        self.last_attempt = current;
+        if self
+            .grant
+            .as_ref()
+            .is_none_or(|grant| !self.network.up(grant))
+            && let Err(error) = self.network.hold()
+        {
+            self.failure = Some(error.to_string());
+            return;
+        }
+        let avoid = self
+            .grant
+            .as_ref()
+            .and_then(|grant| (!self.network.up(grant)).then_some(grant.data.server_name.as_str()));
+        let result = match self
+            .broker
+            .peer(self.desired.country.as_deref(), avoid)
+            .await
+        {
+            Ok(grant) => {
+                let current = self.grant.take();
+                match current.filter(|old| {
+                    old.data == grant.data
+                        && old.certificate_expires_at == grant.certificate_expires_at
+                        && self.network.up(old)
+                }) {
+                    Some(_) => Ok(grant),
+                    None => self.network.connect(&self.key, &grant).map(|()| grant),
+                }
+            }
+            Err(error) => Err(error.into()),
+        };
+        match result {
+            Ok(grant) => {
+                self.grant = Some(grant);
+                self.failure = None;
+            }
+            Err(error) => self.failure = Some(error.to_string()),
+        }
+    }
+
+    async fn check(&mut self) {
+        if !self.desired.enabled {
+            return;
+        }
+        let current = now();
+        if current.saturating_sub(self.last_attempt) < 30 {
+            return;
+        }
+        if let Some(grant) = &self.grant
+            && grant.certificate_expires_at.saturating_sub(current) > 3600
+            && self.desired.country == grant.requested_country
+            && self.network.up(grant)
+        {
+            self.last_attempt = current;
+            self.failure = self
+                .network
+                .refresh(grant)
+                .err()
+                .map(|error| error.to_string());
+        } else {
+            self.attempt(current).await;
+        }
+    }
+
+    fn status(&self) -> Value {
+        let grant = self.grant.as_ref();
+        json!({
+            "version": 1,
+            "enabled": self.desired.enabled,
+            "routed": self.desired.enabled && grant.is_some_and(|grant| self.network.up(grant)),
+            "country": self.desired.country,
+            "server": grant.map(|grant| grant.data.server_name.as_str()),
+            "serverCountry": grant.map(|grant| grant.data.country.as_str()),
+            "certificateExpiresAt": grant.map(|grant| grant.certificate_expires_at),
+            "failure": self.failure,
+        })
+    }
+
+    async fn handle(&mut self, request: Request) -> Result<Value, BoxError> {
+        match request {
+            Request::Countries => {
+                return Ok(json!({ "version": 1, "countries": self.broker.countries().await? }));
+            }
+            Request::Status => return Ok(self.status()),
+            Request::On => {
+                if !self.desired.enabled {
+                    self.network.enable()?;
+                    if let Err(error) = self.set_desired(Desired {
+                        enabled: true,
+                        country: self.desired.country.clone(),
+                    }) {
+                        self.network.off()?;
+                        return Err(error);
+                    }
+                    self.attempt(now()).await;
+                }
+            }
+            Request::Off => {
+                self.set_desired(Desired {
+                    enabled: false,
+                    country: self.desired.country.clone(),
+                })?;
+                self.network.off()?;
+                self.grant = None;
+                self.failure = None;
+            }
+            Request::Country { country } => {
+                let country = crate::country(country.as_deref())?;
+                self.set_desired(Desired {
+                    enabled: self.desired.enabled,
+                    country,
+                })?;
+                if self.desired.enabled {
+                    self.attempt(now()).await;
+                }
+            }
+        }
+        Ok(self.status())
+    }
+}
+
+async fn read_line(
+    stream: &mut UnixStream,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, BoxError> {
+    let mut line = Vec::new();
+    tokio::time::timeout(
+        timeout,
+        BufReader::new(stream.take(limit + 1)).read_until(b'\n', &mut line),
+    )
+    .await??;
+    if line.len() as u64 > limit || !line.ends_with(b"\n") {
+        return Err("The local control message is incomplete or too large.".into());
+    }
+    Ok(line)
+}
+
+async fn write_line(stream: &mut UnixStream, data: &impl Serialize) -> Result<(), BoxError> {
+    let mut bytes = serde_json::to_vec(data)?;
+    bytes.push(b'\n');
+    tokio::time::timeout(IO_TIMEOUT, stream.write_all(&bytes)).await??;
+    Ok(())
+}
+
+pub async fn request(socket: &Path, request: &Request) -> Result<Value, BoxError> {
+    let mut stream = UnixStream::connect(socket).await?;
+    write_line(&mut stream, request).await?;
+    let line = read_line(&mut stream, MAX_RESPONSE, RESPONSE_TIMEOUT).await?;
+    let response: Value = serde_json::from_slice(&line)?;
+    if response["ok"] != true {
+        return Err(response["error"]
+            .as_str()
+            .unwrap_or("The desktop service refused the request.")
+            .to_owned()
+            .into());
+    }
+    Ok(response["result"].clone())
+}
+
+fn bind_socket(path: &Path) -> Result<UnixListener, BoxError> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if !metadata.file_type().is_socket()
+            || std::os::unix::net::UnixStream::connect(path).is_ok()
+        {
+            return Err("The local control socket already exists.".into());
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
+}
+
+pub fn guard_at_start(stored: &Path) -> Result<(), BoxError> {
+    match std::fs::read(stored) {
+        Ok(bytes) => {
+            if serde_json::from_slice::<Desired>(&bytes).map_or(true, |desired| desired.enabled) {
+                Network::hold_before_config()?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            Network::hold_before_config()?;
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+pub async fn serve(
+    broker: Broker,
+    key: Key,
+    address: SocketAddrV4,
+    socket: PathBuf,
+    stored: PathBuf,
+) -> Result<(), BoxError> {
+    // Bind exclusively before touching persistent routing and state.
+    let listener = bind_socket(&socket)?;
+    let _socket_guard = SocketGuard(socket);
+    let mut desktop = Desktop::new(broker, key, address, stored)?;
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => desktop.check().await,
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted?;
+                let outcome = match read_line(&mut stream, MAX_REQUEST, IO_TIMEOUT).await {
+                    Ok(line) => match serde_json::from_slice(&line) {
+                        Ok(request) => desktop.handle(request).await,
+                        Err(_) => Err("Invalid local control request.".into()),
+                    },
+                    Err(error) => Err(error),
+                };
+                let response = match outcome {
+                    Ok(result) => json!({ "ok": true, "result": result }),
+                    Err(error) => json!({ "ok": false, "error": error.to_string() }),
+                };
+                let _ = write_line(&mut stream, &response).await;
+            }
+        }
+    }
+}
+
+struct SocketGuard(PathBuf);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}

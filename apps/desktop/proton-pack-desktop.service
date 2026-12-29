@@ -1,0 +1,22 @@
+[Unit]
+Description=Proton Pack Linux Client
+Requires=proton-pack-desktop-guard.service
+After=proton-pack-desktop-guard.service
+
+[Service]
+Type=simple
+User=root
+Group=proton-pack
+UMask=0077
+RuntimeDirectory=proton-pack
+RuntimeDirectoryMode=0750
+StateDirectory=proton-pack-desktop
+StateDirectoryMode=0700
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ExecStart=/usr/local/bin/proton-pack-desktop serve /etc/proton-pack/desktop.json
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

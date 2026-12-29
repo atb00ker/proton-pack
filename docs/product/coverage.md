@@ -18,5 +18,6 @@ Maps each item in [requirements.md](./requirements.md) to an issue, behavior tha
 | Current tunnel keeps working while the container is down | [#7](https://github.com/atb00ker/proton-pack/issues/7) | Built: the configured server stays while the broker is unreachable |
 | Architecture decision recorded as an ADR | [ADR-005](../adr/005-protonvpn-container.md) | Done |
 | MIT license after checking third-party obligations | [#3](https://github.com/atb00ker/proton-pack/issues/3) | Done |
+| Linux desktop enrollment and guarded host routing | [#81](https://github.com/atb00ker/proton-pack/issues/81) | [CLI and local control](../../apps/desktop/README.md) |
 | Rich management UI, extra VPN features, other client platforms | none | Out of scope |
 | ProtonVPN as a ZTNET exit | ZTNET | Out of scope here |

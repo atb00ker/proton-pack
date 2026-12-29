@@ -14,7 +14,7 @@
 
 </div>
 
-Proton Pack brings ProtonVPN connectivity to places where the official client is unavailable or awkward: a Linux Docker container and a very small OpenWrt router. One `protonvpn` container on an always-on x86-64 host holds the Proton session, hands WireGuard peers to routers over the LAN and can run its own tunnel for containers that join its network. The router package only needs WireGuard and a small shell script.
+Proton Pack brings ProtonVPN connectivity to places where the official client is unavailable or awkward: a Linux Docker container, a very small OpenWrt router, and an optional Linux desktop service. One `protonvpn` container on an always-on x86-64 host holds the Proton session, hands WireGuard peers to the router and desktop clients and can run its own tunnel for containers that join its network. The router package only needs WireGuard and a small shell script.
 
 The repository follows the [RustInit](https://github.com/atb00ker/template-rust-init) conventions: a Rust (axum) API on a clean, domain-driven structure. It has no web app and no database. The roadmap lives in the [GitHub issues](https://github.com/atb00ker/proton-pack/issues).
 

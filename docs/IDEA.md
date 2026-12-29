@@ -50,9 +50,13 @@ Proton Pack is a small personal project that makes an ordinary ProtonVPN connect
 - Routing the host's own traffic through the container.
 - New client platforms as a condition for the Docker container and router package.
 
+## Linux Desktop
+
+- The Linux desktop client takes its server from the broker, as routers do, and works without
+  ZTNET or Tailscale. It offers country and connection controls through a local socket.
+
 ## Later
 
-- A client for a Linux desktop that takes its server from the container, as routers do, and works without ZTNET or Tailscale. It is a proposal ([#81](https://github.com/atb00ker/proton-pack/issues/81)) that waits for the open questions below.
 - Other environments where the official client is unsupported.
 - The x86-64 host as a VPN gateway for the LAN, as an optional mode ([ADR-005](adr/005-protonvpn-container.md)).
 
@@ -63,12 +67,7 @@ Proton Pack is a small personal project that makes an ordinary ProtonVPN connect
 
 ## Open Questions
 
-These belong to [#81](https://github.com/atb00ker/proton-pack/issues/81) and block it.
-
-- Does the desktop use the container in the lab, or run the whole of Proton Pack itself?
-- Does a phone count as a client like a router, with a token made by hand, or does it need an easier way to connect?
-- May the lab be the only place that renews a connection? A device away from home then needs the private network for that.
-- How does ZTNET learn that the service is enabled, and which countries it offers?
+- Android enrollment depends on the feasibility of combining Proton with the existing Android VPN service.
 
 ## Words
 

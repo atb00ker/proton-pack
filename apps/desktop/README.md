@@ -1,4 +1,4 @@
-# Linux Desktop Enrollment Check
+# Linux Desktop
 
 The enrollment check verifies a registered Linux device can get a signed WireGuard peer from the
 Proton Pack broker. The commands report enrollment and available countries. They perform no routing
@@ -30,3 +30,42 @@ Run `proton-pack-desktop countries <config>` for the country list or
 `proton-pack-desktop check <config> CH` to verify enrollment for a specific country.
 Omit the country for the broker's best choice. A successful answer identifies the verified peer
 and its signed certificate expiry.
+
+## Route a Linux Desktop
+
+The host service uses the same enrollment. It needs Linux WireGuard, nftables, iproute2,
+wireguard-tools, coreutils and systemd-resolved. The broker still runs on the always-on host
+and renews Proton certificates. Pin its reachable IPv4 address in `brokerAddress` when using
+an HTTPS hostname. The service can use a broker reached through Tailscale.
+
+Install the binary to `/usr/local/bin/proton-pack-desktop` and both supplied units to
+`/etc/systemd/system/`. Create the system group `proton-pack`
+and add the users allowed to control host routing. Keep the configuration and its directory
+under root control. Write the JSON to `/etc/proton-pack/desktop.json` and point it at
+root-owned private token and WireGuard key files. Run
+`sudo systemctl enable proton-pack-desktop-guard.service` and
+`sudo systemctl enable --now proton-pack-desktop.service`. The guard runs before the uplink on
+hosts managed by NetworkManager or systemd-networkd. On those systems, a failed boot guard
+also prevents the network manager from starting.
+
+Use `proton-pack-desktop on`, `off`, `status`, `countries` and `country CH`. Use
+`country any` for the broker's preferred server. The service remembers the enabled state and
+country. An enabled status reports the user's intent. The separate `routed` field reports a
+recent WireGuard handshake, a valid certificate and the presence of the tunnel route and guard.
+If the broker is unreachable, the current tunnel can run until its signed deadline. Public
+IPv4 stays blocked when the tunnel is unavailable or the deadline passes. Public IPv6 and
+direct DNS are blocked while Proton is on. The host can still reach directly attached private
+networks and Tailscale peers. Ordinary routing returns after `off`. Turn Proton off before
+disabling and removing both units.
+
+### Local Control
+
+Authorized users can send a single UTF-8 JSON request followed by a newline to
+`/run/proton-pack/control.sock`. The available requests are `{"op":"on"}`, `{"op":"off"}`,
+`{"op":"status"}`, `{"op":"countries"}`, `{"op":"country","country":"CH"}` and
+`{"op":"country","country":null}` for the broker's preferred country. Each reply is one JSON
+line with an `ok` boolean and a `result` or `error` field. A result always contains
+`version: 1`. The countries result contains the broker's country list. All other results contain
+`enabled`, `routed`, `country`, `server`, `serverCountry`, `certificateExpiresAt` in Unix
+seconds, and `failure`. Country, server and expiry fields may be null. The `failure` field
+contains the latest connection error or null.

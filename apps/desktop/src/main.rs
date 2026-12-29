@@ -1,7 +1,9 @@
 mod broker;
+mod network;
+mod service;
 
-use std::io::{self, Read, Write};
-use std::net::IpAddr;
+use std::io::{self, Write};
+use std::net::{IpAddr, SocketAddrV4};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,6 +14,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::broker::Broker;
+use crate::service::Request;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -28,8 +31,9 @@ fn private_file(path: &Path) -> Result<String, BoxError> {
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 || metadata.len() > 4096 {
-        return Err("The key and token must be private regular files.".into());
+        return Err("The key and token must be private files owned by the operator.".into());
     }
+    use std::io::Read;
     let mut secret = String::new();
     file.take(4097).read_to_string(&mut secret)?;
     if secret.len() > 4096 || secret.trim().is_empty() {
@@ -38,20 +42,32 @@ fn private_file(path: &Path) -> Result<String, BoxError> {
     Ok(secret.trim().to_owned())
 }
 
-fn config(path: &Path) -> Result<Broker, BoxError> {
+fn config(path: &Path) -> Result<(Broker, Key, Option<SocketAddrV4>), BoxError> {
     let settings: Settings = serde_json::from_slice(&std::fs::read(path)?)?;
     let token = private_file(&settings.token_file)?;
     let private = private_file(&settings.private_key_file)?;
     let key =
         Key::try_from(private.as_str()).map_err(|_| "The WireGuard private key is invalid.")?;
-    Ok(Broker::new(
-        Url::parse(&settings.broker_url)?,
+    let url = Url::parse(&settings.broker_url)?;
+    let address = match url.host() {
+        Some(url::Host::Ipv4(address)) => Some(address),
+        Some(url::Host::Domain(_)) => match settings.broker_address {
+            Some(IpAddr::V4(address)) => Some(address),
+            _ => None,
+        },
+        _ => None,
+    };
+    let address = address
+        .map(|address| SocketAddrV4::new(address, url.port_or_known_default().unwrap_or(443)));
+    let broker = Broker::new(
+        url,
         settings.broker_address,
         &settings.broker_key,
         settings.client,
         token,
         key.public_key().to_string(),
-    )?)
+    )?;
+    Ok((broker, key, address))
 }
 
 fn country(value: Option<&str>) -> Result<Option<String>, BoxError> {
@@ -65,6 +81,12 @@ fn country(value: Option<&str>) -> Result<Option<String>, BoxError> {
     }
 }
 
+async fn local(request: &Request) -> Result<(), BoxError> {
+    let output = service::request(Path::new(service::SOCKET), request).await?;
+    writeln!(io::stdout().lock(), "{output}")?;
+    Ok(())
+}
+
 async fn run() -> Result<(), BoxError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -73,9 +95,24 @@ async fn run() -> Result<(), BoxError> {
             let key = Key::try_from(private.as_str()).map_err(|_| "The WireGuard private key is invalid.")?;
             writeln!(io::stdout().lock(), "{}", key.public_key())?;
         }
+        [operation] if operation == "guard-at-start" => service::guard_at_start(Path::new(service::STATE))?,
+        [operation, path] if operation == "serve" => {
+            service::guard_at_start(Path::new(service::STATE))?;
+            let (broker, key, address) = config(Path::new(path))?;
+            let address = address.ok_or("The Linux service needs the broker's IPv4 address.")?;
+            service::serve(broker, key, address, service::SOCKET.into(), service::STATE.into()).await?;
+        }
+        [operation] if operation == "on" => local(&Request::On).await?,
+        [operation] if operation == "off" => local(&Request::Off).await?,
+        [operation] if operation == "status" => local(&Request::Status).await?,
+        [operation] if operation == "countries" => local(&Request::Countries).await?,
         [operation, path] if operation == "countries" => {
-            let countries = config(Path::new(path))?.countries().await?;
+            let countries = config(Path::new(path))?.0.countries().await?;
             writeln!(io::stdout().lock(), "{}", serde_json::to_string(&countries)?)?;
+        }
+        [operation, selection] if operation == "country" => {
+            let selection = selection.to_str().ok_or("The country must be UTF-8.")?;
+            local(&Request::Country { country: country(Some(selection))? }).await?;
         }
         [operation, path, rest @ ..] if operation == "check" && rest.len() <= 1 => {
             let selected = match rest.first() {
@@ -83,7 +120,7 @@ async fn run() -> Result<(), BoxError> {
                 None => None,
             };
             let country = country(selected)?;
-            let grant = config(Path::new(path))?.peer(country.as_deref(), None).await?;
+            let grant = config(Path::new(path))?.0.peer(country.as_deref(), None).await?;
             writeln!(
                 io::stdout().lock(),
                 "Verified peer {} in {}. Certificate expires at {} (Unix seconds).",
@@ -91,7 +128,7 @@ async fn run() -> Result<(), BoxError> {
             )?;
         }
         _ => return Err(
-            "Usage: proton-pack-desktop key <private-key-file> | countries <config> | check <config> [country|any]".into()
+            "Usage: proton-pack-desktop key <private-key-file> | serve <config> | check <config> [country|any] | on | off | status | countries [config] | country <code|any>".into()
         ),
     }
     Ok(())

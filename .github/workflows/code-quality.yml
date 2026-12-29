@@ -141,6 +141,37 @@ jobs:
           BRUNO_API_EXECUTABLE: target/release/server
         run: bash scripts/test-bruno.sh
 
+      - name: Verify Linux routing with and without Tailscale
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends dbus iproute2 iputils-ping nftables systemd-resolved wireguard-tools
+          sudo modprobe wireguard
+          sudo modprobe tun
+          sudo install -d -m 0700 /var/lib/proton-pack-desktop /etc/wireguard
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          cargo build --release --locked -p proton-pack-desktop
+          CGO_ENABLED=0 go build -o "$fixture/broker-fixture" apps/desktop/tests/fixture.go
+          curl --fail --silent --show-error --location \
+            https://pkgs.tailscale.com/stable/tailscale_1.106.6_amd64.tgz -o "$fixture/tailscale.tgz"
+          curl --fail --silent --show-error --location \
+            https://github.com/juanfont/headscale/releases/download/v0.29.8/headscale_0.29.8_linux_amd64 -o "$fixture/headscale"
+          (
+            cd "$fixture"
+            sha256sum --check <<'SUMS'
+          c5913f5e0ffe507759df6bdc318c6668b808dd798dd48ccdb085403c3b702eb7  tailscale.tgz
+          4f55dc066924bdc234a4b300c7330df4fbd89d42ba180176b6335d4a3c19759b  headscale
+          SUMS
+            tar -xzf tailscale.tgz --strip-components=1 tailscale_1.106.6_amd64/tailscale tailscale_1.106.6_amd64/tailscaled
+            chmod +x headscale
+          )
+          for mode in standalone tailnet; do
+            extra=()
+            if [[ "$mode" == tailnet ]]; then extra+=("$fixture"); fi
+            sudo unshare --mount --net --propagation private bash apps/desktop/tests/run.sh \
+              target/release/server target/release/proton-pack-desktop "$fixture/broker-fixture" "${extra[@]}"
+          done
+
       - name: Verify the static container
         if: needs.scope.outputs.image == 'true' && github.event_name != 'push'
         run: |

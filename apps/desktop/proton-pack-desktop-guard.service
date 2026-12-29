@@ -1,0 +1,24 @@
+[Unit]
+Description=Restore the Proton Pack desktop output guard
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=network-pre.target NetworkManager.service systemd-networkd.service shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/var/lib/proton-pack-desktop
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+User=root
+Group=proton-pack
+UMask=0077
+StateDirectory=proton-pack-desktop
+StateDirectoryMode=0700
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ExecStart=/usr/local/bin/proton-pack-desktop guard-at-start
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=NetworkManager.service systemd-networkd.service
