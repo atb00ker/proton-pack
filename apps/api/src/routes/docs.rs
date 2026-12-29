@@ -6,7 +6,7 @@ use axum::http::header::CONTENT_SECURITY_POLICY;
 use axum::response::Html;
 use axum::routing::get;
 use axum::{Json, Router};
-use proton_pack_contracts::ErrorResponse;
+use proton_pack_contracts::{ErrorResponse, SignedPeerPayload};
 use utoipa::openapi::OpenApi as OpenApiDocument;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -26,7 +26,7 @@ use crate::config::AppState;
         (name = "peers", description = "Peers, countries and status for a registered client"),
         (name = "tunnel", description = "The container's own tunnel, with the administrator token")
     ),
-    components(schemas(ErrorResponse)),
+    components(schemas(ErrorResponse, SignedPeerPayload)),
     modifiers(&BearerTokens)
 )]
 pub struct ApiDoc;

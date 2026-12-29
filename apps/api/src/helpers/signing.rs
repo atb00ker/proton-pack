@@ -8,10 +8,9 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
-use proton_pack_contracts::{PeerResponse, SignedPeerResponse};
+use proton_pack_contracts::{SignedPeerPayload, SignedPeerResponse};
 use proton_pack_core::{BoxError, DomainError, DomainResult};
 use proton_pack_state::write_private;
-use serde::Serialize;
 
 use crate::config::{AppConfig, Env};
 
@@ -23,15 +22,6 @@ const KEY_SIZE: usize = 40;
 pub struct PeerSigner {
     key: SigningKey,
     fingerprint: [u8; 8],
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SignedPeer<'a> {
-    nonce: &'a str,
-    client: &'a str,
-    requested_country: Option<&'a str>,
-    data: &'a PeerResponse,
 }
 
 impl PeerSigner {
@@ -108,23 +98,12 @@ impl PeerSigner {
         self.usign_value(self.key.verifying_key().as_bytes())
     }
 
-    pub(crate) fn sign(
-        &self,
-        nonce: &str,
-        client: &str,
-        requested_country: Option<&str>,
-        data: PeerResponse,
-    ) -> DomainResult<SignedPeerResponse> {
-        let payload = serde_json::to_string(&SignedPeer {
-            nonce,
-            client,
-            requested_country,
-            data: &data,
-        })
-        .map_err(|error| DomainError::internal("api.peer-signing.encode.failed", error))?;
+    pub(crate) fn sign(&self, grant: SignedPeerPayload) -> DomainResult<SignedPeerResponse> {
+        let payload = serde_json::to_string(&grant)
+            .map_err(|error| DomainError::internal("api.peer-signing.encode.failed", error))?;
         let signature = self.key.sign(payload.as_bytes());
         Ok(SignedPeerResponse {
-            data,
+            data: grant.data,
             signed_payload: payload,
             signature: self.usign_value(&signature.to_bytes()),
         })
@@ -188,11 +167,13 @@ mod tests {
     fn signatures_verify_with_usign() {
         let signer = PeerSigner::generate().expect("signer");
         let signed = signer
-            .sign(
-                "0123456789abcdef0123456789abcdef",
-                "router",
-                Some("CH"),
-                PeerResponse {
+            .sign(SignedPeerPayload {
+                nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+                client: "router".to_owned(),
+                requested_country: Some("CH".to_owned()),
+                client_public_key: crate::helpers::testing::KEY.to_owned(),
+                certificate_expires_at: 4_102_444_800,
+                data: proton_pack_contracts::PeerResponse {
                     server_name: "CH#1".to_owned(),
                     country: "CH".to_owned(),
                     endpoint: "192.0.2.1:51820".to_owned(),
@@ -200,7 +181,7 @@ mod tests {
                     address: "10.2.0.2/32".to_owned(),
                     dns: "10.2.0.1".to_owned(),
                 },
-            )
+            })
             .expect("signed peer");
         let dir = std::env::temp_dir().join(format!("proton-pack-usign-{}", std::process::id()));
         fs::create_dir(&dir).expect("test directory");

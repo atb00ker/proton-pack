@@ -8,7 +8,7 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use proton_pack_contracts::{
     CountryResponse, DetailsResponse, ErrorResponse, ListResponse, PeerQuery, PeerResponse,
-    RegisterClientRequest, RegisteredClient, SignedPeerResponse, StatusResponse,
+    RegisterClientRequest, RegisteredClient, SignedPeerPayload, SignedPeerResponse, StatusResponse,
 };
 use proton_pack_core::{Client, DomainError};
 use proton_pack_middleware::{HttpError, JsonBody, PathParams, QueryParams};
@@ -102,7 +102,7 @@ pub async fn remove(
         (status = OK, description = "A peer signed by the broker for the supplied challenge", body = SignedPeerResponse),
         (status = BAD_REQUEST, description = "Malformed query string", body = ErrorResponse),
         (status = UNAUTHORIZED, description = "Missing or unknown client token", body = ErrorResponse),
-        (status = UNPROCESSABLE_ENTITY, description = "`UNKNOWN_COUNTRY`, `NO_SERVER_AVAILABLE`, `NOT_LOGGED_IN`, `SESSION_EXPIRED`, `PROTON_REFUSED` or `PROTON_UNREACHABLE`", body = ErrorResponse)
+        (status = UNPROCESSABLE_ENTITY, description = "`UNKNOWN_COUNTRY`, `NO_SERVER_AVAILABLE`, `NOT_LOGGED_IN`, `SESSION_EXPIRED`, `PROTON_REFUSED` or `PROTON_UNREACHABLE` or `CERTIFICATE_EXPIRED`", body = ErrorResponse)
     )
 )]
 pub async fn peer(
@@ -134,20 +134,24 @@ pub async fn peer(
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("any"))
         .map(str::to_ascii_uppercase);
-    let peer = state
+    let grant = state
         .vpn
         .peer(&client, country.as_deref(), query.avoid.as_deref(), now())
         .await?;
+    grant.ensure_unexpired(now())?;
+    let peer = grant.peer;
     tracing::info!(
         client = client.name,
         server = peer.server_name,
         "api.peer.issued"
     );
-    Ok(Json(signer.sign(
-        &query.nonce,
-        &client.name,
-        country.as_deref(),
-        PeerResponse {
+    Ok(Json(signer.sign(SignedPeerPayload {
+        nonce: query.nonce,
+        client: client.name,
+        requested_country: country,
+        client_public_key: grant.client_public_key,
+        certificate_expires_at: grant.certificate_expires_at,
+        data: PeerResponse {
             server_name: peer.server_name,
             country: peer.country,
             endpoint: peer.endpoint,
@@ -155,7 +159,7 @@ pub async fn peer(
             address: peer.address,
             dns: peer.dns,
         },
-    )?))
+    })?))
 }
 
 #[utoipa::path(
@@ -319,7 +323,10 @@ mod tests {
 
         let status = call(app, "GET", "/v1/status", Some(&token), None).await;
         assert_eq!(status.body["data"]["session"], "active");
-        assert_eq!(status.body["data"]["certificateExpiresAt"], 31_536_000);
+        assert_eq!(
+            status.body["data"]["certificateExpiresAt"],
+            4_102_444_800_i64
+        );
     }
 
     #[tokio::test]
@@ -358,6 +365,8 @@ mod tests {
                     "nonce": NONCE,
                     "client": "router",
                     "requestedCountry": expected_country,
+                    "clientPublicKey": KEY,
+                    "certificateExpiresAt": 4_102_444_800_i64,
                     "data": body["data"],
                 })
             );

@@ -72,6 +72,30 @@ pub struct Peer {
     pub dns: String,
 }
 
+/// A peer backed by the current certificate of a registered client.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerGrant {
+    pub peer: Peer,
+    pub client_public_key: String,
+    pub certificate_expires_at: i64,
+}
+
+impl PeerGrant {
+    pub fn ensure_unexpired(&self, now: i64) -> DomainResult<()> {
+        if self.certificate_expires_at <= now {
+            return Err(expired_certificate());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn expired_certificate() -> DomainError {
+    DomainError::business_rule(
+        "The registered key has no unexpired certificate for the current Proton login.",
+        "CERTIFICATE_EXPIRED",
+    )
+}
+
 impl Catalog {
     /// The best-scored usable server, in `country` when given, avoiding `avoid` (the server the
     /// client is leaving) unless it is the only one.

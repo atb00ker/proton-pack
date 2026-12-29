@@ -2,7 +2,9 @@
 
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use crate::domains::vpn::entities::{Catalog, Client, Country, Peer, SessionState, Status};
+use crate::domains::vpn::entities::{
+    Catalog, Client, Country, Peer, PeerGrant, SessionState, Status, expired_certificate,
+};
 use crate::domains::vpn::ports::{ClientStore, VpnProvider};
 use crate::shared::errors::{DomainError, DomainResult};
 
@@ -102,17 +104,32 @@ impl VpnService {
         country: Option<&str>,
         avoid: Option<&str>,
         now: i64,
-    ) -> DomainResult<Peer> {
+    ) -> DomainResult<PeerGrant> {
         let current = self.registered_client(client)?;
         let session = self.certificate_session()?;
-        if session == current.certificate_session
-            && certificate_valid(current.certificate_expires_at, now)
-            && self.has_snapshot(&session)
+        if session != current.certificate_session
+            || !certificate_valid(current.certificate_expires_at, now)
+            || !self.has_snapshot(&session)
         {
-            return self.read_snapshot(&session, |catalog| catalog.pick(country, avoid));
+            self.ensure_certificate(client, now).await?;
         }
-        self.ensure_certificate(client, now).await?;
-        self.pick(country, avoid, now).await
+        if !self.has_snapshot(&session) {
+            self.refresh(now).await?;
+        }
+        let peer = self.read_snapshot(&session, |catalog| catalog.pick(country, avoid))?;
+        let current = self.registered_client(client)?;
+        self.verify_session(&session)?;
+        let certificate_expires_at = current
+            .certificate_expires_at
+            .filter(|_| current.certificate_session == session)
+            .ok_or_else(expired_certificate)?;
+        let grant = PeerGrant {
+            peer,
+            client_public_key: current.public_key,
+            certificate_expires_at,
+        };
+        grant.ensure_unexpired(now)?;
+        Ok(grant)
     }
 
     pub(crate) async fn pick_tunnel(
@@ -130,22 +147,6 @@ impl VpnService {
             self.refresh(now).await?;
         }
         self.read_snapshot(&session, |catalog| catalog.pick_excluding(country, tried))
-    }
-
-    /// The best server in `country` (or anywhere), avoiding `avoid`; loads the server list on
-    /// first use.
-    pub async fn pick(
-        &self,
-        country: Option<&str>,
-        avoid: Option<&str>,
-        now: i64,
-    ) -> DomainResult<Peer> {
-        self.require_session()?;
-        let session = self.certificate_session()?;
-        if !self.has_snapshot(&session) {
-            self.refresh(now).await?;
-        }
-        self.read_snapshot(&session, |catalog| catalog.pick(country, avoid))
     }
 
     /// Registers a certificate for a key that is not a registered client (the container's own
@@ -247,7 +248,15 @@ impl VpnService {
         if !needs_certificate(&client, &self.certificate_session()?, now) {
             return Ok(false);
         }
-        let outcome = self.certify(&client.public_key, &client.name).await;
+        let outcome = self
+            .certify(&client.public_key, &client.name)
+            .await
+            .and_then(|(expires_at, session)| {
+                if expires_at <= now {
+                    return Err(expired_certificate());
+                }
+                Ok((expires_at, session))
+            });
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         let index = clients
             .iter()
@@ -347,7 +356,7 @@ pub(crate) fn certificate_valid(expires_at: Option<i64>, now: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
 
@@ -358,7 +367,11 @@ mod tests {
     const OTHER_KEY: &str = "Yq0Bm0tYQ1z0eAyVnZ3c8v3q0Bm0tYQ1z0eAyVnZ3c8=";
     const YEAR: i64 = 365 * 24 * 60 * 60;
 
+    type CatalogHook = Box<dyn FnOnce() + Send>;
+
     struct FakeProvider {
+        before_catalog: Mutex<Option<CatalogHook>>,
+        expires_at: AtomicI64,
         certificate_session: Mutex<Option<String>>,
         session: SessionState,
         expired: AtomicBool,
@@ -384,6 +397,10 @@ mod tests {
         }
 
         async fn catalog(&self) -> DomainResult<Catalog> {
+            let hook = self.before_catalog.lock().expect("lock").take();
+            if let Some(hook) = hook {
+                hook();
+            }
             Ok(Catalog {
                 max_tier: 2,
                 servers: vec![Server {
@@ -414,7 +431,7 @@ mod tests {
                 ));
             }
             self.certified.fetch_add(1, Ordering::SeqCst);
-            Ok(YEAR)
+            Ok(self.expires_at.load(Ordering::SeqCst))
         }
     }
 
@@ -440,6 +457,8 @@ mod tests {
 
     fn setup(session: SessionState) -> (VpnService, Arc<FakeProvider>, Arc<MemoryStore>) {
         let provider = Arc::new(FakeProvider {
+            before_catalog: Mutex::new(None),
+            expires_at: AtomicI64::new(YEAR),
             certificate_session: Mutex::new(None),
             session,
             expired: AtomicBool::new(false),
@@ -457,7 +476,14 @@ mod tests {
             .register("router", KEY, "token")
             .expect("registered");
         let peer = service.peer(&client, None, None, 0).await.expect("peer");
-        assert_eq!(peer.server_name, "CH#1");
+        assert_eq!(peer.peer.server_name, "CH#1");
+        assert_eq!(peer.client_public_key, KEY);
+        assert_eq!(peer.certificate_expires_at, YEAR);
+        peer.ensure_unexpired(YEAR - 1).expect("still current");
+        assert_eq!(
+            peer.ensure_unexpired(YEAR).expect_err("expired").code(),
+            "CERTIFICATE_EXPIRED"
+        );
         service
             .peer(&client, Some("ch"), None, 1)
             .await
@@ -481,6 +507,7 @@ mod tests {
                 .peer(&client, None, None, 0)
                 .await
                 .expect("peer")
+                .peer
                 .server_name,
             "CH#1"
         );
@@ -495,6 +522,7 @@ mod tests {
                 .peer(&client, None, None, 1)
                 .await
                 .expect("new peer")
+                .peer
                 .server_name,
             "CH#2"
         );
@@ -505,6 +533,19 @@ mod tests {
             Some("CH#2")
         );
         assert_eq!(provider.certified.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn never_returns_a_peer_grant_with_an_expired_certificate() {
+        let (service, _, _) = setup(SessionState::Active);
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        let failure = service
+            .peer(&client, None, None, YEAR)
+            .await
+            .expect_err("expired upstream certificate must not become a signed grant");
+        assert_eq!(failure.code(), "CERTIFICATE_EXPIRED");
     }
 
     #[tokio::test]
@@ -541,6 +582,80 @@ mod tests {
         let due = YEAR - CERTIFICATE_RENEWAL_SECONDS + 1;
         assert_eq!(service.renew(due, |_, _| {}).await.expect("renewed"), 1);
         assert_eq!(provider.certified.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn invalid_renewal_keeps_the_previous_certificate_until_it_expires() {
+        let (service, provider, _) = setup(SessionState::Active);
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        service
+            .peer(&client, None, None, 0)
+            .await
+            .expect("initial peer");
+
+        let due = YEAR - CERTIFICATE_RENEWAL_SECONDS + 1;
+        provider.expires_at.store(due, Ordering::SeqCst);
+        let mut reported = None;
+        let renewed = service
+            .renew(due, |_, error| reported = Some(error.code().to_owned()))
+            .await
+            .expect("client-specific failure");
+        assert_eq!(renewed, 0);
+        assert_eq!(reported.as_deref(), Some("CERTIFICATE_EXPIRED"));
+        let peer = service
+            .peer(&client, None, None, due)
+            .await
+            .expect("cached peer");
+        assert_eq!(peer.certificate_expires_at, YEAR);
+
+        let new_expiry = YEAR + due;
+        provider.expires_at.store(new_expiry, Ordering::SeqCst);
+        assert_eq!(service.renew(due, |_, _| {}).await.expect("renewed"), 1);
+        let peer = service
+            .peer(&client, None, None, due)
+            .await
+            .expect("cached peer");
+        assert_eq!(peer.certificate_expires_at, new_expiry);
+    }
+
+    #[tokio::test]
+    async fn removal_during_catalog_load_prevents_a_peer_grant() {
+        let (service, provider, _) = setup(SessionState::Active);
+        let service = Arc::new(service);
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        let concurrent_service = Arc::clone(&service);
+        *provider.before_catalog.lock().expect("lock") = Some(Box::new(move || {
+            concurrent_service.remove("router").expect("removed");
+        }));
+        let error = service
+            .peer(&client, None, None, 0)
+            .await
+            .expect_err("removed before selection completed");
+        assert_eq!(error.code(), "ENTITY_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn login_change_during_catalog_load_prevents_a_peer_grant() {
+        let (service, provider, _) = setup(SessionState::Active);
+        let client = service
+            .register("router", KEY, "token")
+            .expect("registered");
+        let concurrent_provider = Arc::clone(&provider);
+        *provider.before_catalog.lock().expect("lock") = Some(Box::new(move || {
+            *concurrent_provider
+                .certificate_session
+                .lock()
+                .expect("lock") = Some("new".to_owned());
+        }));
+        let error = service
+            .peer(&client, None, None, 0)
+            .await
+            .expect_err("login changed before selection completed");
+        assert_eq!(error.code(), "PROTON_SESSION_CHANGED");
     }
 
     #[tokio::test]

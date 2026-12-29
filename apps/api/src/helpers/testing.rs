@@ -78,7 +78,7 @@ impl VpnProvider for FakeProvider {
     }
 
     async fn certify(&self, _public_key: &str, _device_name: &str) -> DomainResult<i64> {
-        Ok(31_536_000)
+        Ok(4_102_444_800)
     }
 }
 
