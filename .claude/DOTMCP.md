@@ -2,7 +2,13 @@
 
 A copy of release 1 of the development guidance in DotMCP (`atb00ker/dotmcp`), from commit `793a83ce9d20445c30f8b641d56ea6fa47407157c933bd075f85c092d1c002b7`.
 
-Do not edit the files listed here. Change them in DotMCP, which refreshes this copy. Skills that are not listed belong to this repository.
+The snapshot was imported on 2026-12-29 in [PR #82](https://github.com/atb00ker/proton-pack/pull/82).
+DotMCP remains the source for edits and future refreshes. The two local wording changes in
+`bootstrap-project/SKILL.md` and `review-project/SKILL.md` remove external source references.
+Skills that are not listed belong to this repository.
+
+The public copy excludes the private security-audit skill and the Voice Input decoder examples.
+It uses local links for copied material.
 
 ## Versions
 

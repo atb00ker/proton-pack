@@ -99,7 +99,7 @@ See [docs/env.md](./docs/env.md) for the full reference.
 - **OpenAPI / Swagger**: [docs/openapi.md](./docs/openapi.md)
 - [Deploy the container](./docs/deployment-container.md)
 - **Shared conventions** (what flows from the template to other repos, and how): [docs/template/README.md](https://github.com/atb00ker/template-rust-init/blob/main/docs/template/README.md)
-- [Agent instructions](./CLAUDE.md) for local commands, hooks, path rules and the shared DotMCP working agreement
+- [Agent instructions](./CLAUDE.md) for local commands, hooks, path rules and the [development working agreement](./.claude/DEVELOPMENT.md)
 
 ---
 
