@@ -90,7 +90,8 @@ See [docs/env.md](./docs/env.md) for the full reference.
 - **Architecture**: [docs/adr/001-domain-driven-design.md](./docs/adr/001-domain-driven-design.md) (layering, dependency rules, adding a domain end to end)
 - **Rust backend stack**: [docs/adr/003-rust-backend-stack.md](./docs/adr/003-rust-backend-stack.md)
 - **Contracts**: [docs/adr/004-contracts.md](./docs/adr/004-contracts.md)
-- **Product**: [idea](./docs/product/idea.md), [requirements](./docs/product/requirements.md) and [coverage](./docs/product/coverage.md)
+- **Idea and architecture**: [docs/IDEA.md](./docs/IDEA.md) and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
+- **Product**: [requirements](./docs/product/requirements.md) and [coverage](./docs/product/coverage.md)
 - **Design**: [ADR-005](./docs/adr/005-protonvpn-container.md), one `protonvpn` container for the router API and the tunnel
 - **Environment variables**: [docs/env.md](./docs/env.md)
 - **Data on the server**: [docs/server-data.md](./docs/server-data.md) (every stored field, and who reads it)
