@@ -1,0 +1,25 @@
+[package]
+name = "proton-pack-desktop"
+description = "Linux client for a Proton Pack broker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+defguard_wireguard_rs = { workspace = true }
+ed25519-dalek = { workspace = true }
+getrandom = { workspace = true }
+proton-pack-contracts = { workspace = true }
+proton-pack-core = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true
