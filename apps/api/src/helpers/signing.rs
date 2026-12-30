@@ -103,7 +103,6 @@ impl PeerSigner {
             .map_err(|error| DomainError::internal("api.peer-signing.encode.failed", error))?;
         let signature = self.key.sign(payload.as_bytes());
         Ok(SignedPeerResponse {
-            data: grant.data,
             signed_payload: payload,
             signature: self.usign_value(&signature.to_bytes()),
         })

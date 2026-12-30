@@ -610,10 +610,6 @@ put() {
 put_fw4_include() (
 	section=$1 path=$2 position=$3
 	shift 3
-	# Older installs use these section names for zone-wide rules.
-	if [ "$(private_uci get "$section")" != include ]; then
-		private_uci delete "$section" || true
-	fi
 	put "$section" include type=nftables "path=$RUN_DIR/$path" "position=$position" "$@"
 )
 
@@ -630,9 +626,6 @@ route_source() {
 		say "The network '$source' is in no firewall zone; add it to one first."
 		return 1
 	}
-	# Remove the old broad main-table shortcuts when upgrading.
-	private_uci delete network.protonpack_local || true
-	private_uci delete network.protonpack_local6 || true
 	private_uci set "network.$(iface).nohostroute=1" &&
 	put network.protonpack_tunnel rule "in=$source" "lookup=$TABLE" "priority=$((RULES + 1))" &&
 	put network.protonpack_blackhole route interface=loopback target=0.0.0.0/0 "table=$TABLE" \
@@ -653,8 +646,8 @@ route_source() {
 }
 
 unroute_source() {
-	for section in network.protonpack_local network.protonpack_tunnel network.protonpack_blackhole \
-		network.protonpack_local6 network.protonpack_refuse6 network.protonpack_dns_route firewall.protonpack_devices \
+	for section in network.protonpack_tunnel network.protonpack_blackhole \
+		network.protonpack_refuse6 network.protonpack_dns_route firewall.protonpack_devices \
 		firewall.protonpack_forward \
 		firewall.protonpack_dns firewall.protonpack_dns6; do
 		private_uci delete "$section" || true

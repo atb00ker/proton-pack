@@ -232,6 +232,7 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use ed25519_dalek::{Signature, VerifyingKey};
+    use proton_pack_contracts::SignedPeerPayload;
     use proton_pack_core::SessionState;
     use proton_pack_proton::{ApiConfig, ProtonApi, ProtonProvider};
     use serde_json::json;
@@ -291,6 +292,11 @@ mod tests {
             .to_owned()
     }
 
+    fn signed_peer(body: &serde_json::Value) -> SignedPeerPayload {
+        serde_json::from_str(body["signedPayload"].as_str().expect("signed payload"))
+            .expect("decoded peer")
+    }
+
     #[tokio::test]
     async fn registers_a_client_and_hands_out_peers() {
         let app = app();
@@ -298,9 +304,11 @@ mod tests {
 
         let response = call(app.clone(), "GET", &peer_uri(""), Some(&token), None).await;
         assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(response.body["data"]["serverName"], "CH#1");
-        assert_eq!(response.body["data"]["endpoint"], "192.0.2.1:51820");
-        assert_eq!(response.body["data"]["address"], "10.2.0.2/32");
+        assert!(response.body.get("data").is_none());
+        let peer = signed_peer(&response.body).data;
+        assert_eq!(peer.server_name, "CH#1");
+        assert_eq!(peer.endpoint, "192.0.2.1:51820");
+        assert_eq!(peer.address, "10.2.0.2/32");
 
         let rotated = call(
             app.clone(),
@@ -310,7 +318,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(rotated.body["data"]["serverName"], "DE#1");
+        assert_eq!(signed_peer(&rotated.body).data.server_name, "DE#1");
 
         let unknown = call(
             app.clone(),
@@ -364,18 +372,13 @@ mod tests {
             verifying_key
                 .verify_strict(payload.as_bytes(), &signature)
                 .expect("signature verifies");
-            let decoded: serde_json::Value = serde_json::from_str(payload).expect("signed JSON");
-            assert_eq!(
-                decoded,
-                json!({
-                    "nonce": NONCE,
-                    "client": "router",
-                    "requestedCountry": expected_country,
-                    "clientPublicKey": KEY,
-                    "certificateExpiresAt": 4_102_444_800_i64,
-                    "data": body["data"],
-                })
-            );
+            let decoded: SignedPeerPayload = serde_json::from_str(payload).expect("signed JSON");
+            assert_eq!(decoded.nonce, NONCE);
+            assert_eq!(decoded.client, "router");
+            assert_eq!(json!(decoded.requested_country), expected_country);
+            assert_eq!(decoded.client_public_key, KEY);
+            assert_eq!(decoded.certificate_expires_at, 4_102_444_800_i64);
+            assert!(body.get("data").is_none());
         }
     }
 
@@ -449,7 +452,7 @@ mod tests {
             .expect("request");
         let response = send(app.clone(), request).await;
         assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(response.body["data"]["serverName"], "DE#1");
+        assert_eq!(signed_peer(&response.body).data.server_name, "DE#1");
 
         let request = Request::builder()
             .uri("/v1/peer")
