@@ -63,6 +63,27 @@ direct DNS are blocked while Proton is on. The host can still reach directly att
 networks and Tailscale peers. Ordinary routing returns after `off`. Turn Proton off before
 disabling and removing both units.
 
+### Recover a Blocked Desktop
+
+If the token, settings or saved state cannot be read, use `proton-pack-desktop status` to
+see the failure. The service treats a damaged state file as enabled. Run
+`proton-pack-desktop off` to restore ordinary routing and write a disabled state file.
+Correct any settings or file permissions, then restart the service before turning Proton on.
+
+If systemd has stopped retrying, run `sudo systemctl reset-failed proton-pack-desktop.service`
+and `sudo systemctl start proton-pack-desktop.service`. If the service still cannot start,
+stop it and run the installed binary in the foreground.
+
+```sh
+sudo systemctl stop proton-pack-desktop.service
+sudo install -d -m 0750 -g proton-pack /run/proton-pack
+sudo /usr/local/bin/proton-pack-desktop serve /etc/proton-pack/desktop.json
+```
+
+In a second terminal run `sudo proton-pack-desktop off` and check that
+`sudo proton-pack-desktop status` shows `enabled: false`. Then press Ctrl+C in the first
+terminal. Restart the systemd service once the settings are fixed.
+
 ### Update or Remove
 
 Build the new binary from the trusted checkout. Turn off the running desktop client before
