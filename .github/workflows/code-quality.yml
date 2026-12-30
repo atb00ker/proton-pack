@@ -158,6 +158,33 @@ jobs:
           (cd apps/api/tests/proton-login && go build -mod=readonly -o "$fixture" .)
           python3 apps/api/tests/proton-login/run.py target/release/server "$fixture" packages/proton/tests/signed-modulus.txt
 
+      - name: Verify the container tunnel firewall
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends iproute2
+          sudo unshare --net bash apps/api/tests/tunnel-firewall.sh "$PWD/target/release/server"
+
+      - name: Verify the privileged socket and signature tests
+        run: |
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          git init "$fixture/usign"
+          git -C "$fixture/usign" fetch --depth 1 https://github.com/openwrt/usign.git c4c72b1b07945ee192361dc751291a7c98d6adcd
+          git -C "$fixture/usign" checkout --detach FETCH_HEAD
+          cmake -S "$fixture/usign" -B "$fixture/bin"
+          cmake --build "$fixture/bin"
+          cargo test --locked -p proton-pack-api -p proton-pack-proton --no-run --message-format=json > "$fixture/tests.json"
+          jq -er 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+            "$fixture/tests.json" > "$fixture/tests"
+          sudo unshare --net bash -c '
+            set -eu
+            ip link set lo up
+            export PATH="$1:$PATH"
+            while IFS= read -r test; do
+              timeout 60s "$test" --ignored
+            done < "$2"
+          ' bash "$fixture/bin" "$fixture/tests"
+
       - name: Run Bruno smoke tests
         env:
           BRUNO_API_EXECUTABLE: target/release/server
