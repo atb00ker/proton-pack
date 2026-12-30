@@ -1,7 +1,7 @@
 //! Own the desktop's WireGuard device, policy routing, DNS link and traffic guard.
 
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
@@ -30,13 +30,22 @@ const LOCAL: &[(u32, (Ipv4Addr, u8))] = &[
 ];
 
 pub struct Network {
-    pub broker: SocketAddrV4,
+    broker: SocketAddrV4,
+    installed_guard: Option<String>,
 }
 
 impl Network {
-    pub fn enable(&self) -> Result<(), BoxError> {
+    pub fn new(broker: SocketAddrV4) -> Self {
+        Self {
+            broker,
+            installed_guard: None,
+        }
+    }
+
+    pub fn enable(&mut self) -> Result<(), BoxError> {
         check_route_table()?;
         reconcile_rules(Some(*self.broker.ip()), false)?;
+        reconcile_ipv6(true, false)?;
         if let Err(error) = self.hold() {
             self.off()?;
             return Err(error);
@@ -44,24 +53,41 @@ impl Network {
         Ok(())
     }
 
-    pub fn hold(&self) -> Result<(), BoxError> {
-        Self::guard(Some(self.broker), None)?;
+    pub fn hold(&mut self) -> Result<(), BoxError> {
+        self.install_guard(None)?;
+        reconcile_ipv6(true, true)?;
         check_route_table()?;
         reconcile_rules(Some(*self.broker.ip()), true)
     }
 
     pub fn hold_before_config() -> Result<(), BoxError> {
-        Self::guard(None, None)
+        Self::guard(None, None)?;
+        reconcile_ipv6(true, true)?;
+        Ok(())
     }
 
-    pub fn refresh(&self, grant: &SignedPeerPayload) -> Result<(), BoxError> {
-        Self::guard(Some(self.broker), Some(grant))
+    pub fn refresh(&mut self, grant: &SignedPeerPayload) -> Result<(), BoxError> {
+        self.install_guard(Some(grant))
     }
 
-    pub fn connect(&self, private_key: &Key, grant: &SignedPeerPayload) -> Result<(), BoxError> {
-        Self::guard(Some(self.broker), None)?;
-        check_route_table()?;
-        reconcile_rules(Some(*self.broker.ip()), true)?;
+    pub fn recover(&mut self, grant: Option<&SignedPeerPayload>) -> Result<(), BoxError> {
+        if self.protected()? {
+            return Ok(());
+        }
+        let current = grant.filter(|grant| self.tunnel_ready(grant));
+        self.hold()?;
+        if let Some(grant) = current {
+            self.refresh(grant)?;
+        }
+        Ok(())
+    }
+
+    pub fn connect(
+        &mut self,
+        private_key: &Key,
+        grant: &SignedPeerPayload,
+    ) -> Result<(), BoxError> {
+        self.hold()?;
         if !owned_link()? {
             run("ip", &["link", "add", DEVICE, "type", "wireguard"])?;
             run("ip", &["link", "set", "dev", DEVICE, "alias", OWNER])?;
@@ -91,12 +117,13 @@ impl Network {
         )?;
         run("resolvectl", &["dns", DEVICE, &grant.data.dns])?;
         run("resolvectl", &["domain", DEVICE, "~."])?;
-        Self::guard(Some(self.broker), Some(grant))
+        self.refresh(grant)
     }
 
-    pub fn off(&self) -> Result<(), BoxError> {
+    pub fn off(&mut self) -> Result<(), BoxError> {
         let had_guard = owned_table()?.is_some();
         reconcile_rules(None, true)?;
+        reconcile_ipv6(false, true)?;
         if owned_link()? {
             check_route_table()?;
             run("ip", &["link", "delete", "dev", DEVICE])?;
@@ -104,15 +131,34 @@ impl Network {
         if had_guard {
             run("nft", &["delete", "table", "inet", NFT_TABLE])?;
         }
+        self.installed_guard = None;
         Ok(())
     }
 
     pub fn up(&self, grant: &SignedPeerPayload) -> bool {
-        if broker::now() >= grant.certificate_expires_at
-            || owned_table().ok().flatten().is_none_or(|rules| {
-                !rules.contains("meta time <") || !rules.contains("policy drop")
-            })
-        {
+        self.protected().unwrap_or(false)
+            && self
+                .installed_guard
+                .as_ref()
+                .is_some_and(|rules| rules.contains("meta time <"))
+            && self.tunnel_ready(grant)
+    }
+
+    fn protected(&self) -> Result<bool, BoxError> {
+        Ok(self.installed_guard.is_some()
+            && owned_table()? == self.installed_guard
+            && reconcile_ipv6(true, false)?)
+    }
+
+    fn install_guard(&mut self, grant: Option<&SignedPeerPayload>) -> Result<(), BoxError> {
+        self.installed_guard = None;
+        Self::guard(Some(self.broker), grant)?;
+        self.installed_guard = Some(owned_table()?.ok_or("The traffic guard is missing.")?);
+        Ok(())
+    }
+
+    fn tunnel_ready(&self, grant: &SignedPeerPayload) -> bool {
+        if broker::now() >= grant.certificate_expires_at {
             return false;
         }
         run("ip", &["-4", "route", "get", "192.0.2.255"]).is_ok_and(|route| {
@@ -243,7 +289,7 @@ fn owned_table() -> Result<Option<String>, BoxError> {
     {
         return Ok(None);
     }
-    let table = run("nft", &["list", "table", "inet", NFT_TABLE])?;
+    let table = run("nft", &["-s", "list", "table", "inet", NFT_TABLE])?;
     if !table.contains("comment \"Proton Pack desktop guard v1\"") {
         return Err("The nftables table name reserved for Proton Pack is already in use.".into());
     }
@@ -370,21 +416,22 @@ struct Rule {
 
 struct RuleSpec {
     priority: u32,
-    destination: Option<(Ipv4Addr, u8)>,
+    destination: Option<(IpAddr, u8)>,
     table: Option<&'static str>,
     mark: Option<&'static str>,
     suppress_default: bool,
 }
 
 impl RuleSpec {
-    fn accepts(&self, rule: &Rule) -> bool {
+    fn accepts(&self, rule: &Rule, host_prefix: u8) -> bool {
         let destination_matches = match (self.destination, rule.dst.as_deref()) {
             (None, None) => self.priority != 5291,
             (_, Some(address)) if self.priority == 5291 => {
                 address.parse::<Ipv4Addr>().is_ok() && rule.dstlen.unwrap_or(32) == 32
             }
             (Some((expected, prefix)), Some(address)) => {
-                address.parse::<Ipv4Addr>() == Ok(expected) && rule.dstlen.unwrap_or(32) == prefix
+                address.parse::<IpAddr>() == Ok(expected)
+                    && rule.dstlen.unwrap_or(host_prefix) == prefix
             }
             _ => false,
         };
@@ -403,13 +450,19 @@ impl RuleSpec {
             && rule.extra.is_empty()
     }
 
-    fn change(&self, operation: &str, rule: Option<&Rule>) -> Result<(), BoxError> {
+    fn change(
+        &self,
+        family: &str,
+        host_prefix: u8,
+        operation: &str,
+        rule: Option<&Rule>,
+    ) -> Result<(), BoxError> {
         let priority = self.priority.to_string();
-        let mut args = vec!["-4", "rule", operation, "pref", &priority, "iif", "lo"];
+        let mut args = vec![family, "rule", operation, "pref", &priority, "iif", "lo"];
         let destination = if let Some(rule) = rule {
             rule.dst
                 .as_ref()
-                .map(|dst| format!("{dst}/{}", rule.dstlen.unwrap_or(32)))
+                .map(|dst| format!("{dst}/{}", rule.dstlen.unwrap_or(host_prefix)))
         } else {
             self.destination
                 .map(|(dst, prefix)| format!("{dst}/{prefix}"))
@@ -435,10 +488,8 @@ impl RuleSpec {
 }
 
 fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError> {
-    let output = run("ip", &["-j", "-N", "-d", "-4", "rule", "show"])?;
-    let rules: Vec<Rule> = serde_json::from_str(&output)?;
     let main = Some("254"); // RT_TABLE_MAIN in numeric iproute2 output.
-    let dns = Some((Ipv4Addr::new(10, 2, 0, 1), 32));
+    let dns = Some((Ipv4Addr::new(10, 2, 0, 1).into(), 32));
     let mut specifications = vec![
         RuleSpec {
             priority: 5290,
@@ -449,7 +500,7 @@ fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError
         },
         RuleSpec {
             priority: 5291,
-            destination: broker.map(|address| (address, 32)),
+            destination: broker.map(|address| (address.into(), 32)),
             table: main,
             mark: None,
             suppress_default: false,
@@ -469,11 +520,11 @@ fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError
             suppress_default: false,
         },
     ];
-    for &(priority, network) in LOCAL {
+    for &(priority, (address, prefix)) in LOCAL {
         for (offset, table) in [(0, main), (1, None)] {
             specifications.push(RuleSpec {
                 priority: priority + offset,
-                destination: Some(network),
+                destination: Some((address.into(), prefix)),
                 table,
                 mark: None,
                 suppress_default: offset == 0,
@@ -489,22 +540,64 @@ fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError
             suppress_default: false,
         });
     }
+    reconcile("-4", &specifications, broker, broker.is_some(), apply)?;
+    Ok(())
+}
+
+fn reconcile_ipv6(enabled: bool, apply: bool) -> Result<bool, BoxError> {
+    let local = |priority, hextet, prefix| RuleSpec {
+        priority,
+        destination: Some((Ipv6Addr::new(hextet, 0, 0, 0, 0, 0, 0, 0).into(), prefix)),
+        table: Some("254"),
+        mark: None,
+        suppress_default: true,
+    };
+    reconcile(
+        "-6",
+        &[
+            local(5294, 0xfc00, 7),
+            local(5296, 0xfe80, 10),
+            local(5298, 0xff02, 16),
+            RuleSpec {
+                priority: 5303,
+                destination: None,
+                table: None,
+                mark: None,
+                suppress_default: false,
+            },
+        ],
+        None,
+        enabled,
+        apply,
+    )
+}
+
+fn reconcile(
+    family: &str,
+    specifications: &[RuleSpec],
+    broker: Option<Ipv4Addr>,
+    enabled: bool,
+    apply: bool,
+) -> Result<bool, BoxError> {
+    let output = run("ip", &["-j", "-N", "-d", family, "rule", "show"])?;
+    let rules: Vec<Rule> = serde_json::from_str(&output)?;
+    let host_prefix = if family == "-4" { 32 } else { 128 };
     let mut present = Vec::new();
-    for spec in &specifications {
+    for spec in specifications {
         let mut at_priority = rules.iter().filter(|rule| rule.priority == spec.priority);
         let first = at_priority.next();
-        if broker.is_some()
+        if enabled
             && let Some(rule) = first
-            && (!spec.accepts(rule) || at_priority.next().is_some())
+            && (!spec.accepts(rule, host_prefix) || at_priority.next().is_some())
         {
             return Err("A routing priority reserved for Proton Pack is already in use.".into());
         }
         // While turning off, remove only a single exact owned rule per reserved priority.
-        if broker.is_none() {
+        if !enabled {
             let mut matching = first
                 .into_iter()
                 .chain(at_priority)
-                .filter(|rule| spec.accepts(rule));
+                .filter(|rule| spec.accepts(rule, host_prefix));
             let exact = matching.next();
             if matching.next().is_some() {
                 return Err("There are duplicate Proton Pack routing rules.".into());
@@ -515,7 +608,7 @@ fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError
         }
     }
     if !apply {
-        return Ok(());
+        return Ok(present.iter().all(Option::is_some));
     }
     for (spec, rule) in specifications.iter().zip(present) {
         let current_broker = rule
@@ -523,15 +616,15 @@ fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError
             .and_then(|dst| dst.parse().ok());
         let replace = broker.is_some() && spec.priority == 5291 && current_broker != broker;
         if let Some(rule) = rule
-            && (broker.is_none() || replace)
+            && (!enabled || replace)
         {
-            spec.change("del", Some(rule))?;
+            spec.change(family, host_prefix, "del", Some(rule))?;
         }
-        if broker.is_some() && (rule.is_none() || replace) {
-            spec.change("add", None)?;
+        if enabled && (rule.is_none() || replace) {
+            spec.change(family, host_prefix, "add", None)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn run(name: &str, args: &[&str]) -> Result<String, BoxError> {
