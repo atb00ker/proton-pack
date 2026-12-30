@@ -89,6 +89,18 @@ expect_eq "$(get network.protonpack_server)" wireguard_proton "peer section"
 expect_eq "$(get proton-pack.main.server)" 'NL#3' "remembered server"
 grep -q "ifup proton" "$FAKE/log" || fail "interface not brought up"
 
+reset
+answer /v1/peer 200 "$(peer 'NL#3' NL 198.51.100.3)"
+printf '%s\n' 65536 >"$FAKE/response-size"
+run connect
+expect_eq "$code" 0 "accepts a response at the byte limit"
+printf '%s\n' 65537 >"$FAKE/response-size"
+answer '/v1/peer?avoid=NL%233' 200 "$(peer 'GB#7' GB 198.51.100.7)"
+run connect
+expect_eq "$code" 4 "rejects a response over the byte limit"
+expect_eq "$(get network.protonpack_server.endpoint_host)" 198.51.100.3 "keeps previous peer after size rejection"
+rm "$FAKE/response-size"
+
 # Even a syntactically valid peer must carry the right signed request context.
 for problem in unsigned-peer wrong-nonce wrong-country wrong-client wrong-signature; do
 	touch "$FAKE/$problem"

@@ -15,6 +15,8 @@ use crate::error::ProtonError;
 #[cfg(target_os = "linux")]
 use crate::marked::MarkedTransport;
 
+pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Where and as whom the container talks to Proton.
 #[derive(Clone, Debug)]
 pub struct ApiConfig {
@@ -43,15 +45,10 @@ impl ProtonApi {
     pub fn new(config: ApiConfig) -> Result<Self, ProtonError> {
         let https_only =
             reqwest::Url::parse(&config.base_url).is_ok_and(|url| url.scheme() == "https");
-        let redirect = if https_only {
-            reqwest::redirect::Policy::default()
-        } else {
-            reqwest::redirect::Policy::none()
-        };
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .https_only(https_only)
-            .redirect(redirect)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(ProtonError::Http)?;
         Ok(Self {
@@ -137,9 +134,29 @@ impl ProtonApi {
         let response = request.send().await.map_err(ProtonError::Http)?;
         let status = response.status();
         check_status(status, response.headers())?;
-        let bytes = response.bytes().await.map_err(ProtonError::Http)?;
+        let bytes = read_bounded(response, MAX_RESPONSE_BYTES).await?;
         decode(status, &bytes)
     }
+}
+
+async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ProtonError> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(ProtonError::ResponseTooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(ProtonError::Http)? {
+        if chunk.len() > limit - body.len() {
+            return Err(ProtonError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[derive(Deserialize)]
@@ -222,6 +239,69 @@ mod tests {
             decode::<Body>(StatusCode::OK, br#"{"Code":1000,"values":false}"#),
             Err(ProtonError::Response(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn configured_client_returns_redirect_status() {
+        let address = serve_fixture(
+            "302 Found",
+            "Location: /catalog\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let base_url = format!("http://{address}");
+        let client = ProtonApi::new(ApiConfig {
+            base_url: base_url.clone(),
+            app_version: "test".into(),
+            user_agent: "test".into(),
+        })
+        .expect("client");
+        let response = client.http.get(base_url).send().await.expect("response");
+        assert_eq!(response.status(), StatusCode::FOUND);
+    }
+
+    async fn serve_fixture(status: &'static str, wire: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("connection");
+            let mut request = [0; 1024];
+            assert_ne!(stream.read(&mut request).await.expect("request"), 0);
+            stream
+                .write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{wire}").as_bytes())
+                .await
+                .expect("response");
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn bounds_fixed_and_streamed_responses() {
+        for (wire, accept) in [
+            ("Content-Length: 4\r\n\r\n1234", true),
+            ("Content-Length: 5\r\n\r\n12345", false),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n2\r\n12\r\n2\r\n34\r\n0\r\n\r\n",
+                true,
+            ),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n2\r\n12\r\n3\r\n345\r\n0\r\n\r\n",
+                false,
+            ),
+        ] {
+            let address = serve_fixture("200 OK", wire).await;
+            let response = reqwest::get(format!("http://{address}"))
+                .await
+                .expect("response");
+            let result = read_bounded(response, 4).await;
+            if accept {
+                assert_eq!(result.expect("accepted"), b"1234");
+            } else {
+                assert!(matches!(result, Err(ProtonError::ResponseTooLarge)));
+            }
+        }
     }
 
     #[test]

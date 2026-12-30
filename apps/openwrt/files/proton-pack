@@ -35,28 +35,40 @@ iface() {
 
 # GET <path> from the broker; the body goes to stdout. The token travels as the Basic password
 # because older uclient-fetch cannot set headers, and -q would also hide the HTTP error. Fails with the exit codes above.
-fetch() {
+fetch() (
 	broker=$(setting broker)
 	token=$(setting token)
 	if [ -z "$broker" ] || [ -z "$token" ]; then
 		say "Set proton-pack.main.broker and proton-pack.main.token first."
 		return 1
 	fi
-	errors=$(mktemp)
-	if body=$(uclient-fetch -T 15 -O - --user router --password "$token" "$broker$1" 2>"$errors"); then
-		rm -f "$errors"
-		echo "$body"
-		return 0
+	work=$(mktemp -d) || return 5
+	worker=
+	trap 'if [ -n "$worker" ]; then kill "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
+	trap 'exit 5' HUP INT TERM
+	mkfifo "$work/response" || return 5
+	timeout --signal=KILL 15 uclient-fetch -T 15 -O - --user router --password "$token" "$broker$1" \
+		>"$work/response" 2>"$work/errors" &
+	worker=$!
+	# Read one extra byte to distinguish an exact-size response from overflow.
+	head -c 65537 "$work/response" >"$work/body" || return 5
+	result=0
+	wait "$worker" 2>/dev/null || result=$?
+	worker=
+	if [ "$(wc -c <"$work/body")" -gt 65536 ]; then
+		return 4
 	fi
-	status=$(sed -n 's/.*HTTP error \([0-9][0-9]*\).*/\1/p' "$errors" | head -n 1)
-	rm -f "$errors"
+	if [ "$result" -eq 0 ]; then
+		cat "$work/body"
+		return
+	fi
+	status=$(sed -n 's/.*HTTP error \([0-9][0-9]*\).*/\1/p' "$work/errors" | head -n 1)
 	case "$status" in
 		401 | 403) return 2 ;;
-		422) return 4 ;;
 		'') return 5 ;;
 		*) return 4 ;;
 	esac
-}
+)
 
 field() { jsonfilter -s "$1" -e "$2" 2>/dev/null; }
 
