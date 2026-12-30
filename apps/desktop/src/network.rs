@@ -1,4 +1,4 @@
-//! Own the desktop's WireGuard device, policy routing, DNS link and output guard.
+//! Own the desktop's WireGuard device, policy routing, DNS link and traffic guard.
 
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
@@ -158,6 +158,7 @@ impl Network {
                 broker.port()
             );
         }
+        let mut tunnel_rule = String::new();
         if let Some(grant) = grant {
             let deadline = run(
                 "date",
@@ -170,9 +171,11 @@ impl Network {
             )?;
             let expiry = deadline.trim();
             let endpoint = grant.data.endpoint.parse::<SocketAddrV4>()?;
+            tunnel_rule =
+                format!("meta nfproto ipv4 oifname \"{DEVICE}\" meta time < \"{expiry}\" accept\n");
+            rules += &tunnel_rule;
             rules += &format!(
-                "meta nfproto ipv4 oifname \"{DEVICE}\" meta time < \"{expiry}\" accept\n\
-                 meta mark {MARK} ip daddr {} udp dport {} meta time < \"{expiry}\" accept\n",
+                "meta mark {MARK} ip daddr {} udp dport {} meta time < \"{expiry}\" accept\n",
                 endpoint.ip(),
                 endpoint.port(),
             );
@@ -183,22 +186,32 @@ impl Network {
                   tcp dport 53 drop\n\
                   ip daddr 10.2.0.1 drop\n\
                   meta skuid 0 meta nfproto ipv4 meta mark & 0x00ff0000 == 0x00080000 meta l4proto { tcp, udp } accept\n\
-                  oifname \"tailscale0\" ip daddr 100.64.0.0/10 accept\n\
-                  oifname \"tailscale0\" ip6 daddr fd7a:115c:a1e0::/48 accept\n";
+";
+        let mut local = String::from(
+            "oifname \"tailscale0\" ip daddr 100.64.0.0/10 accept\n\
+             oifname \"tailscale0\" ip6 daddr fd7a:115c:a1e0::/48 accept\n",
+        );
         for route in direct_routes("-4")? {
-            rules += &format!(
+            local += &format!(
                 "oifname \"{}\" ip daddr {} accept\n",
                 route.device, route.destination
             );
         }
         for route in direct_routes("-6")? {
+            local += &format!(
+                "oifname \"{}\" ip6 daddr {} accept\n",
+                route.device, route.destination
+            );
             rules += &format!(
-                "oifname \"{}\" ip6 daddr {} accept\n\
-                 oifname \"{}\" ip6 daddr ff02::/16 ip6 hoplimit 255 icmpv6 type \
+                "oifname \"{}\" ip6 daddr ff02::/16 ip6 hoplimit 255 icmpv6 type \
                  {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert }} accept\n",
-                route.device, route.destination, route.device
+                route.device
             );
         }
+        rules += &local;
+        rules += "}\nchain forward { type filter hook forward priority filter; policy drop;\n";
+        rules += &tunnel_rule;
+        rules += &local;
         rules += "}\n}\n";
         let mut child = Command::new("timeout")
             .args(["-k", "1s", "5s", "nft", "-f", "-"])
@@ -213,7 +226,7 @@ impl Network {
         let result = child.wait_with_output()?;
         if !result.status.success() {
             return Err(format!(
-                "The output guard could not be installed: {}",
+                "The traffic guard could not be installed: {}",
                 String::from_utf8_lossy(&result.stderr).trim()
             )
             .into());

@@ -16,6 +16,7 @@ cleanup() {
   set +e
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
   for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null; done
+  ip netns del client 2>/dev/null
   ip netns del desktop 2>/dev/null
   ip netns del peer 2>/dev/null
   rm -rf -- "$work"
@@ -71,6 +72,19 @@ ip -n desktop -6 addr add fd21:1::2/64 dev eth0 nodad
 ip addr add 198.19.34.99/32 dev lo
 ip addr add 198.19.34.100/32 dev lo
 in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "No direct baseline"
+
+# A second namespace represents a client of an already configured desktop router.
+ip netns add client
+ip -n desktop link add client-veth type veth peer name eth0 netns client
+ip -n desktop addr add 192.168.79.1/24 dev client-veth
+ip -n desktop link set client-veth up
+ip -n client addr add 192.168.79.2/24 dev eth0
+ip -n client link set eth0 up
+ip -n client route add default via 192.168.79.1
+ip route add 192.168.79.0/24 via 192.168.77.2
+in_desktop sysctl -qw net.ipv4.ip_forward=1
+client_ping() { ip netns exec client ping -c1 -W2 "$1" >/dev/null 2>&1; }
+client_ping 198.19.34.99 || fail "No forwarded baseline"
 
 if [[ -n "$tailnet_tools" ]]; then
   # The same suite runs with and without Tailscale.
@@ -161,6 +175,10 @@ private_paths() {
     wait_for 12 tail_reaches || fail "Tailscale peer traffic stopped"
   fi
 }
+forwarding_policy() {
+  client_ping 192.168.77.1 || fail "Forwarded local traffic stopped"
+  if client_ping 198.19.34.99; then fail "Forwarded public traffic used the uplink"; fi
+}
 start_desktop
 in_desktop ip -4 rule add pref 5290 lookup main
 if desk on >/dev/null 2>&1; then fail "A foreign routing rule should prevent activation"; fi
@@ -180,6 +198,7 @@ in_desktop resolvectl domain protonpack0 | grep -q '~\.' || fail "Tunnel DNS lac
 in_desktop resolvectl query --type=A internet.fixture.test | grep -q '198.19.34.99' ||
   fail "The host resolver could not reach Proton DNS"
 private_paths
+forwarding_policy
 
 # The public fixture address still answers on the direct uplink after the peer disappears.
 peer_key=$(wg pubkey < "$work/desktop.key")
@@ -191,6 +210,7 @@ fi
 nft list counter inet desktop_fixture direct | grep -q 'packets 0' ||
   fail "The outage probe appeared on the direct path"
 private_paths
+forwarding_policy
 
 # Deadline enforcement must survive the service going away without cleanup.
 kill "$client"
@@ -207,6 +227,7 @@ wg set wg-peer peer "$peer_key" allowed-ips 10.2.0.2/32
 start_desktop
 wait_for 65 tunneled || fail "Stored enabled state did not recover after restart"
 desk off >/dev/null || fail "Disable refused"
+client_ping 198.19.34.99 || fail "Disable failed to restore forwarded routing"
 in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "Disable failed to restore direct routing"
 nft list counter inet desktop_fixture direct | grep -Eq 'packets [1-9][0-9]*' || fail "Traffic did not return to the direct path"
 echo "Verified WireGuard, private paths, certificate expiry, recovery and resolver configuration"
