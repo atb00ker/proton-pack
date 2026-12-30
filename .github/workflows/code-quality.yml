@@ -201,6 +201,7 @@ jobs:
             -d '{"name":"ci","publicKey":"hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="}' >/dev/null
           docker rm -f api
           docker volume rm proton-pack-ci
+          python3 scripts/test-catalog-memory.py --image proton-pack-api:ci
 
   # The OpenWrt script runs under a POSIX shell against fake router tools; no SDK needed.
   openwrt:

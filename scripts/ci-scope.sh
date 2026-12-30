@@ -19,6 +19,7 @@ classify() (
     case "$path" in
       *.md|biome.json|.vscode/*.json) lint=true ;;
       apps/api/Dockerfile|.dockerignore|apps/api/src/bin/*|\
+      packages/proton/src/api.rs|packages/proton/src/provider.rs|scripts/test-catalog-memory.py|\
       Cargo.lock|Cargo.toml|rust-toolchain.toml|apps/api/Cargo.toml|packages/*/Cargo.toml)
         rust=true image=true ;;
       apps/api/*|packages/*|rustfmt.toml) rust=true ;;
