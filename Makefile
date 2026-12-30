@@ -47,8 +47,9 @@ lint-shell:
 test-openwrt:
 	shellcheck -s sh apps/openwrt/files/proton-pack apps/openwrt/files/proton-pack.defaults apps/openwrt/files/proton-pack.iface apps/openwrt/tests/bin/*
 	shellcheck -s sh -e SC2034,SC2317 apps/openwrt/files/proton-pack.init
-	shellcheck apps/openwrt/tests/run.sh
+	shellcheck apps/openwrt/tests/run.sh apps/openwrt/tests/policy.sh
 	bash apps/openwrt/tests/run.sh
+	bash apps/openwrt/tests/policy.sh
 
 check: lint-shell
 	cargo fmt --all
