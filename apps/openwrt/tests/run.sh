@@ -301,6 +301,7 @@ esac
 # Only the chosen network's device is routed into the tunnel's table.
 reset
 echo "proton-pack.main.source=guest" >>"$FAKE/uci"
+echo "proton-pack.main.local_prefix=203.0.113.0/24 198.51.100.0/24 2001:db8:20::/64" >>"$FAKE/uci"
 
 run apply
 expect_eq "$code" 0 "apply exit"
@@ -324,8 +325,13 @@ grep -Fq "iifname \$protonpack_source ip saddr != @protonpack_brokers" "$PROTONP
 grep -Fq "iifname \$protonpack_source meta nfproto ipv6" "$PROTONPACK_RUN_DIR/fw4-dns6.nft" ||
 	fail "IPv6 DNS should match the source device"
 expect_eq "$(grep -c '^service ' "$FAKE/log")" 2 "reloads"
-grep -q 'iifname "br-guest" oifname != { "proton", "tailscale0", "br-lan" } counter drop' "$FAKE/guard" ||
-	fail "guard must match the source device and only allow trusted interfaces"
+grep -q 'iifname "br-guest" oifname "br-lan" ip daddr 203.0.113.0/24 accept' "$FAKE/guard" ||
+	fail "guard must match both the destination prefix and local device"
+grep -q 'iifname "br-guest" counter drop' "$FAKE/guard" || fail "missing forwarding fallback"
+grep -q 'to 192.168.11.0/24 lookup 1001' "$FAKE/log" || fail "missing local route"
+if grep -q '172.0.0.0/8\|192.0.2.0/24' "$FAKE/log" "$FAKE/guard"; then
+	fail "unconfigured nonlocal route was installed"
+fi
 grep -q 'ip -4 rule add pref 5300 iif br-guest to 203.0.113.0/24 lookup 1001 protocol 99' "$FAKE/log" ||
 	fail "missing trusted IPv4 prefix rule"
 grep -q 'ip -6 rule add pref 5300 iif br-guest to 2001:db8:20::/64 lookup 1001 protocol 99' "$FAKE/log" ||
