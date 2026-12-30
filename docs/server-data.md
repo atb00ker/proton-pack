@@ -37,7 +37,7 @@ The operator can also mount files with the administrator token, the Proton passw
 | Who | What |
 | --- | --- |
 | Proton | The account, the address of the container, the public keys, and the name of each client as the name of its device |
-| The container's log | Method, path, status and duration of requests, names of clients that were added, removed or connected, and the server they were given |
+| The container's log | Method, path, status and duration of requests, the client connection’s IP address for refused HTTP requests, names of clients that were added, removed or connected, and the server they were given |
 
 ## Where End-to-End Encryption Does Not Apply
 

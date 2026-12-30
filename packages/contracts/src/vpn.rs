@@ -5,7 +5,7 @@ use utoipa::{IntoParams, ToSchema};
 
 /// `POST /v1/clients` body.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterClientRequest {
     /// 1 to 32 lowercase letters, digits or hyphens.
     pub name: String,
@@ -23,7 +23,7 @@ pub struct RegisteredClient {
 
 /// `GET /v1/peer` query.
 #[derive(Clone, Debug, Default, Deserialize, Eq, IntoParams, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct PeerQuery {
     /// A fresh challenge of exactly 32 lowercase hexadecimal characters.

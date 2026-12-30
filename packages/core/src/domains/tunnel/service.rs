@@ -130,6 +130,11 @@ impl TunnelService {
             Some(_) => TunnelState::Down,
         };
         let peer = inner.connection.as_ref().map(|connection| &connection.peer);
+        let error = if state == TunnelState::Up {
+            None
+        } else {
+            inner.error.clone()
+        };
         TunnelStatus {
             state,
             country: inner.country.clone(),
@@ -141,7 +146,7 @@ impl TunnelService {
                 .as_ref()
                 .map(|connection| connection.connected_at),
             traffic,
-            error: inner.error.clone(),
+            error,
         }
     }
 

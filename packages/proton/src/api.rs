@@ -151,8 +151,7 @@ struct ResponseStatus<'a> {
 }
 
 fn decode<T: DeserializeOwned>(status: StatusCode, bytes: &[u8]) -> Result<T, ProtonError> {
-    let summary: ResponseStatus<'_> =
-        serde_json::from_slice(bytes).map_err(ProtonError::Response)?;
+    let summary: ResponseStatus<'_> = serde_json::from_slice(bytes).map_err(invalid_response)?;
     let code = summary.code.unwrap_or(0);
     if !status.is_success() || !matches!(code, 1000 | 1001) {
         return Err(ProtonError::Api {
@@ -163,7 +162,16 @@ fn decode<T: DeserializeOwned>(status: StatusCode, bytes: &[u8]) -> Result<T, Pr
                 .map_or_else(|| "no message".to_owned(), |message| message.into_owned()),
         });
     }
-    serde_json::from_slice(bytes).map_err(ProtonError::Response)
+    serde_json::from_slice(bytes).map_err(invalid_response)
+}
+
+fn invalid_response(error: serde_json::Error) -> ProtonError {
+    tracing::warn!(
+        line = error.line(),
+        column = error.column(),
+        "proton.api.response.invalid"
+    );
+    ProtonError::Response(error)
 }
 
 fn check_status(

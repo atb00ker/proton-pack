@@ -84,6 +84,7 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
         vpn,
         tunnel.clone(),
         config.refresh_interval,
+        config.session_file(),
     ));
     let health_tunnel = tunnel.clone();
     let health = tokio::spawn(async move {

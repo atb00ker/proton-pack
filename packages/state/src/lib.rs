@@ -11,12 +11,15 @@ use serde::{Deserialize, Serialize};
 /// Writes `bytes` to `path` with mode `0600` (parent directory `0700`) through a temporary file
 /// and a rename, so readers never see a partial file.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-    }
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let directory = fs::File::open(parent)?;
     let temporary = path.with_extension("tmp");
     let mut file = OpenOptions::new()
         .write(true)
@@ -26,7 +29,13 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .open(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::rename(&temporary, path)
+    fs::rename(&temporary, path)?;
+    // Rename already published the new data. Report a durability failure without telling
+    // callers to keep obsolete in-memory authorization or credential state.
+    if let Err(error) = directory.sync_all() {
+        tracing::error!(reason = %error, "state.directory.sync.failed");
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]

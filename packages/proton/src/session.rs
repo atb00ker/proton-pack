@@ -44,7 +44,13 @@ impl Session {
     /// Publishes an interactive sign-in and returns the session it replaced.
     pub fn replace(&self, path: &Path) -> Result<Option<Self>, ProtonError> {
         let _lock = lock(path)?;
-        let previous = Self::load(path)?;
+        let previous = match Self::load(path) {
+            Err(ProtonError::Json(_)) => {
+                tracing::warn!("proton.session.file.replaced-invalid");
+                None
+            }
+            other => other?,
+        };
         self.write(path)?;
         Ok(previous)
     }
@@ -119,6 +125,22 @@ fn lock(path: &Path) -> Result<File, ProtonError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_sign_in_can_replace_damaged_state() {
+        let path =
+            std::env::temp_dir().join(format!("proton-pack-session-repair-{}", std::process::id()));
+        std::fs::write(&path, "invalid JSON").expect("damaged state");
+        let session = Session {
+            uid: "fixture".to_owned(),
+            access_token: "test-access".to_owned(),
+            refresh_token: "test-refresh".to_owned(),
+        };
+        assert_eq!(session.replace(&path).expect("verified sign-in"), None);
+        assert_eq!(Session::load(&path).expect("repaired state"), Some(session));
+        std::fs::remove_file(&path).expect("clean state");
+        std::fs::remove_file(path.with_extension("lock")).expect("clean lock");
+    }
 
     #[test]
     fn round_trips_and_hides_tokens_from_debug() {

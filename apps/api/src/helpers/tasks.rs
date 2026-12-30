@@ -24,11 +24,24 @@ pub async fn maintain(
     vpn: Arc<VpnService>,
     tunnel: Option<Arc<TunnelController>>,
     interval: Duration,
+    session_file: PathBuf,
 ) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sign_in_poll = tokio::time::interval(SIGN_IN_CHECK);
+    sign_in_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut session = session_uid(&session_file);
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = sign_in_poll.tick() => {
+                let stored = session_uid(&session_file);
+                let signed_in = stored.is_some() && stored != session;
+                session = stored;
+                if !signed_in { continue; }
+                ticker.reset();
+            }
+        }
         if refresh(&vpn).await {
             if let Some(tunnel) = &tunnel
                 && let Err(error) = tunnel.renew_connected().await
