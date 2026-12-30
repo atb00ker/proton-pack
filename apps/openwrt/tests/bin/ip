@@ -37,12 +37,12 @@ case "$*" in
 		if [ -f "$FAKE/ipv6-missing" ]; then
 			printf '[]\n'
 		else
-			device=$(sed -n 's/.*iifname "\([^"]*\)".*/\1/p' "$FAKE/guard" | tail -n 1)
+			device=$(sed -n 's/.*iifname "\([^"]*\)" counter .*drop$/\1/p' "$FAKE/guard" | tail -n 1)
 			printf '[{"priority":5301,"src":"all","iif":"%s","action":"unreachable"}]\n' "$device"
 		fi
 		;;
 	'-j -4 route show table main dev br-lan')
-		printf '[{"dst":"203.0.113.0/24","protocol":"kernel"},{"dst":"198.51.100.0/24","protocol":"static","gateway":"203.0.113.2","metric":10},{"dst":"default","protocol":"static"}]\n'
+		printf '[{"dst":"203.0.113.0/24","protocol":"kernel"},{"dst":"198.51.100.0/24","protocol":"static","gateway":"203.0.113.2","metric":10},{"dst":"192.168.11.0/24","protocol":"kernel"},{"dst":"172.0.0.0/8","protocol":"static"},{"dst":"192.0.2.0/24","protocol":"static"},{"dst":"default","protocol":"static"}]\n'
 		;;
 	'-j -6 route show table main dev br-lan')
 		printf '[{"dst":"2001:db8:20::/64","protocol":"static"},{"dst":"fe80::/64","protocol":"kernel"}]\n'

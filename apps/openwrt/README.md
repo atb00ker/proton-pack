@@ -96,7 +96,7 @@ The priorities come after the rules of `tailscaled` (5210 to 5270), so tailnet a
 
 When the broker is on the source network, its current local IPv4 addresses can reach the WAN on TCP 443 and TCP or UDP 53. This lets the broker contact Proton and resolve names while the tunnel is down. Its DNS requests skip the tunnel DNS redirect. The router resolves the broker again before fetching a peer and during its regular checks, so changes to the broker hostname or address update the exception. Other source devices remain subject to the tunnel routing and forward guard.
 
-The local table uses routes on static local interfaces, including delegated IPv6 routes and configured static routes through those devices. To include a local interface with another protocol, use `uci add_list proton-pack.main.local_network=iot` with its logical network name. Keep uplinks out of this list. The router refreshes these exceptions when interfaces change.
+The local table uses private, shared, and link-local prefixes on static local interfaces. To preserve a route outside those ranges, list its exact kernel prefix with `uci add_list proton-pack.main.local_prefix=2001:db8:20::/64`. The route must still be on an eligible local device. To include a local interface with another protocol, use `uci add_list proton-pack.main.local_network=iot` with its logical network name. Keep uplinks out of this list. The router refreshes these exceptions when interfaces change.
 
 Disable Firewall4 software and hardware flow offloading before enabling Proton Pack routing. Offloaded connections can bypass the forward guard.
 
