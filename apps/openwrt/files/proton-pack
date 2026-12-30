@@ -257,7 +257,8 @@ local_devices() (
 		while IFS= read -r status; do
 			name=$(field "$status" '@.interface')
 			device=$(field "$status" '@.l3_device')
-			valid_device "$device" && [ -n "$name" ] || continue
+			valid_device "$device" || continue
+			[ -n "$name" ] || continue
 			case "$device" in lo | "$source_device" | "$tunnel_device") continue ;; esac
 			case " $default_devices " in *" $device "*) continue ;; esac
 			[ "$(fw4 -q network "$name" 2>/dev/null)" != wan ] || continue

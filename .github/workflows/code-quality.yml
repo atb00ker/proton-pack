@@ -73,7 +73,17 @@ jobs:
         run: pnpm biome ci .
 
       - name: Run markdownlint
-        run: pnpm check:markdown
+        run: |
+          pnpm check:markdown
+          pnpm exec markdownlint '.claude/**/*.md'
+
+      - name: Check shell scripts
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          make lint-shell
 
   rust:
     name: Rust

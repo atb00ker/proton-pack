@@ -87,3 +87,5 @@ debug = false
 # Release builds drop their symbols, which makes the binaries markedly smaller.
 [profile.release]
 strip = true
+lto = "thin"
+codegen-units = 1

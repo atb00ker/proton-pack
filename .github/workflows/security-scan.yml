@@ -33,9 +33,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Prepare disposable scan credentials
+        run: |
+          mkdir -m 0700 .web-scan
+          openssl rand -hex 32 > .web-scan/admin-token
+          cp apps/api/Dockerfile .web-scan/Dockerfile
+          printf '\nCOPY --chown=10001:10001 --chmod=0400 .web-scan/admin-token /proton-pack-scan-token\n' >> .web-scan/Dockerfile
+
       - name: Start the server and run Nmap, ffuf, OWASP ZAP and Nuclei
         uses: host39/.github/security/web@b02d7e3e3ed8b7783e0c083d4dcb3d9f573f4674
         with:
+          dockerfile: .web-scan/Dockerfile
           env: |
             STATE_DIR=/var/lib/proton-pack
-            PROTONPACK_ADMIN_TOKEN_FILE=/etc/hostname
+            PROTONPACK_ADMIN_TOKEN_FILE=/proton-pack-scan-token
