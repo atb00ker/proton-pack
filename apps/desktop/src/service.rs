@@ -228,15 +228,18 @@ impl Desktop {
             Ok((grant, peer)) => self.install(grant, peer),
             Err(error) => {
                 // A failed refresh must not strand a live, signed peer behind a closed guard.
-                if let Some(grant) = stale
+                let recovery = if let Some(grant) = stale
                     && now() < grant.certificate_expires_at
                     && !self.network.up(grant)
-                    && let Err(error) = self.network.connect(&enrollment.key, grant)
                 {
-                    self.failure = Some(error.to_string());
-                    return;
-                }
-                Err(error.into())
+                    self.network.connect(&enrollment.key, grant)
+                } else if self.grant.is_none() && self.desired.peer.is_some() {
+                    // The resolver or network may not have been ready at startup.
+                    self.restore()
+                } else {
+                    Ok(())
+                };
+                recovery.and(Err(error.into()))
             }
         };
         self.failure = result.err().map(|error| error.to_string());

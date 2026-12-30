@@ -140,7 +140,7 @@ openssl req -new -newkey rsa:2048 -nodes -subj '/CN=broker.fixture.test' \
 printf '%s\n' 'subjectAltName=DNS:broker.fixture.test' 'extendedKeyUsage=serverAuth' > "$work/tls.ext"
 openssl x509 -req -days 1 -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
   -extfile "$work/tls.ext" -in "$work/tls.csr" -out "$work/tls.crt" >/dev/null 2>&1
-printf '%s\n' "$(($(date +%s) + 100))" > "$work/expiry"
+printf '%s\n' "$(($(date +%s) + 130))" > "$work/expiry"
 "$fixture" "$work/tls.crt" "$work/tls.key" "$(wg pubkey < "$work/peer.key")" \
   192.168.77.1 198.19.34.100 "$work/expiry" >"$work/fixture.log" 2>&1 &
 pids+=("$!")
@@ -269,8 +269,12 @@ in_desktop wg set protonpack0 peer "$(wg pubkey < "$work/peer.key")" remove
 wg set wg-peer peer "$peer_key" allowed-ips 10.2.0.2/32
 wait_for 40 tunneled || fail "The tunnel did not recover during the broker outage"
 stop_desktop
+# The resolver's control socket may appear after the desktop starts.
+mv /run/desktop-proof-bus /run/desktop-bus-wait
 start_desktop
-wait_for 15 tunneled || fail "The service did not restore the signed peer without the broker"
+desk status | grep -q '"routed":false' || fail "Reported a route without resolver setup"
+mv /run/desktop-bus-wait /run/desktop-proof-bus
+wait_for 40 tunneled || fail "The service did not retry the signed peer without the broker"
 desk status | grep -q '"routed":true' || fail "The cached tunnel is not routed"
 stop_desktop
 nft reset counter inet desktop_fixture tunneled >/dev/null
