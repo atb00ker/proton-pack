@@ -120,7 +120,7 @@ async fn run() -> Result<(), BoxError> {
                 None => None,
             };
             let country = country(selected)?;
-            let grant = config(Path::new(path))?.0.peer(country.as_deref(), None).await?;
+            let (grant, _) = config(Path::new(path))?.0.peer(country.as_deref(), None).await?;
             writeln!(
                 io::stdout().lock(),
                 "Verified peer {} in {}. Certificate expires at {} (Unix seconds).",

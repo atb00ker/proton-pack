@@ -55,8 +55,10 @@ recent WireGuard handshake, a valid certificate, the tunnel route and both traff
 While enabled, the service restores its nftables guard if it changes. An independent IPv6
 policy denies public destinations. If the host already forwards traffic for other devices,
 the guard also limits their egress to the tunnel and permitted local destinations.
-If the broker is unreachable, the current tunnel can run until its signed deadline. Public
-IPv4 stays blocked when the tunnel is unavailable or the deadline passes. Public IPv6 and
+The service saves the signed peer in its private state file. If the broker is unreachable,
+the service can restore that peer after a short outage or restart. It checks the signature,
+device key, client, country and deadline before reuse. Turning Proton off clears the saved peer.
+Public IPv4 stays blocked when the tunnel is unavailable or the deadline passes. Public IPv6 and
 direct DNS are blocked while Proton is on. The host can still reach directly attached private
 networks and Tailscale peers. Ordinary routing returns after `off`. Turn Proton off before
 disabling and removing both units.

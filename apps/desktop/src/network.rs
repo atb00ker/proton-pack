@@ -76,7 +76,7 @@ impl Network {
         if self.protected()? {
             return Ok(());
         }
-        let current = grant.filter(|grant| self.tunnel_ready(grant));
+        let current = grant.filter(|grant| broker::now() < grant.certificate_expires_at);
         self.hold()?;
         if let Some(grant) = current {
             self.refresh(grant)?;
