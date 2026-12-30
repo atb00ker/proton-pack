@@ -49,5 +49,11 @@ payload=$(tail -n +2 "$answer" | jq -c --arg nonce "$nonce" --arg client "$clien
 	  clientPublicKey:"fixture-key", certificateExpiresAt:4102444800, data:.data}')
 signature=$(printf '%s' "$payload" | sha256sum | cut -d ' ' -f 1)
 [ ! -f "$FAKE/wrong-signature" ] || signature=wrong
-jq -n --arg payload "$payload" --arg signature "$signature" \
-	'{signedPayload:$payload, signature:$signature}'
+reply=$(jq -n --arg payload "$payload" --arg signature "$signature" \
+	'{signedPayload:$payload, signature:$signature}') || exit 1
+if [ -f "$FAKE/response-size" ]; then
+	size=$(cat "$FAKE/response-size")
+	printf '%s%*s' "$reply" "$((size - ${#reply}))" ''
+else
+	printf '%s\n' "$reply"
+fi

@@ -31,6 +31,8 @@ pub enum ProtonError {
     Stopping,
     #[error("proton.api.response.invalid")]
     Response(#[source] serde_json::Error),
+    #[error("proton.api.response.too-large")]
+    ResponseTooLarge,
     #[error("proton.session.file.failed")]
     File(#[source] std::io::Error),
     #[error("proton.session.file.invalid")]
@@ -53,6 +55,7 @@ impl ProtonError {
             Self::Http(_)
             | Self::Marked(_)
             | Self::Response(_)
+            | Self::ResponseTooLarge
             | Self::RateLimited { .. }
             | Self::Stopping
             | Self::RefreshTask(_) => true,
@@ -88,6 +91,9 @@ impl ProtonError {
             Self::Http(_) | Self::Marked(_) => "Proton could not be reached.".to_owned(),
             Self::Stopping => "The broker is shutting down.".to_owned(),
             Self::RefreshTask(_) => "The broker could not refresh the Proton session.".to_owned(),
+            Self::ResponseTooLarge => {
+                "Proton sent a response larger than the broker accepts.".to_owned()
+            }
             Self::Response(_) => "Proton sent an unreadable response.".to_owned(),
             Self::ControlEndpoint => {
                 "Tunnel mode needs a Proton HTTPS endpoint on port 443.".to_owned()
@@ -126,6 +132,7 @@ impl From<ProtonError> for DomainError {
             ProtonError::Http(_)
             | ProtonError::Marked(_)
             | ProtonError::Response(_)
+            | ProtonError::ResponseTooLarge
             | ProtonError::Stopping
             | ProtonError::RefreshTask(_) => {
                 DomainError::business_rule(error.explain(), "PROTON_UNREACHABLE")

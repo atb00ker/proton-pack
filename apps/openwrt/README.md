@@ -10,7 +10,7 @@
 | `files/proton-pack.defaults` | `/etc/uci-defaults/90-proton-pack` | First install: interface `proton` with a new key and its own routing table, firewall zone `proton` |
 | `files/proton-pack.iface` | `/etc/hotplug.d/iface/99-proton-pack` | Refreshes routing when interfaces or their addresses change |
 
-Dependencies are `kmod-wireguard`, `wireguard-tools`, `ip-full`, `firewall4`, `resolveip`, `jsonfilter`, `uclient-fetch` and `usign`. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`).
+Dependencies are `kmod-wireguard`, `wireguard-tools`, `ip-full`, `firewall4`, `resolveip`, `jsonfilter`, `uclient-fetch`, `coreutils-timeout` and `usign`. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`).
 
 ## Install
 
@@ -25,7 +25,7 @@ Without the SDK, install the dependencies on the router and copy the files by ha
 
 ```bash
 # on the router (opkg on OpenWrt 24.10 and older, apk from 25.12)
-opkg update && opkg install kmod-wireguard wireguard-tools ip-full firewall4 resolveip jsonfilter uclient-fetch usign
+opkg update && opkg install kmod-wireguard wireguard-tools ip-full firewall4 resolveip jsonfilter uclient-fetch coreutils-timeout usign
 # from a computer with this repository
 scp -O apps/openwrt/files/proton-pack root@router:/usr/sbin/proton-pack
 scp -O apps/openwrt/files/proton-pack.config root@router:/tmp/proton-pack.config

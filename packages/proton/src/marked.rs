@@ -25,10 +25,11 @@ use socket2::SockRef;
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tower::Service;
 
+use crate::api::MAX_RESPONSE_BYTES;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ADDRESSES: usize = 32;
-const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const DOCKER_RESOLVER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 11);
 
 type Authorization = dyn Fn(&[Ipv4Addr]) -> io::Result<()> + Send + Sync;
