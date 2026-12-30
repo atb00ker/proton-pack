@@ -1,4 +1,4 @@
-.PHONY: help install update update-latest setup dev test test-openwrt audit check build clean
+.PHONY: help install update update-latest setup dev test test-openwrt lint-shell audit check build clean
 
 .DEFAULT_GOAL := help
 
@@ -13,6 +13,7 @@ help:
 	@echo "  test-openwrt   shellcheck and tests of the OpenWrt script (needs shellcheck, jq)"
 	@echo "  audit          Dependency advisories, licenses, and sources (needs cargo-deny and the network)"
 	@echo "  check          Format, lint, type-check, test, and check dependency boundaries"
+	@echo "  lint-shell     Check repository shell scripts, hooks and desktop test scripts"
 	@echo "  build          Release API binary"
 	@echo "  clean          Wipe build output and dependencies"
 
@@ -39,13 +40,17 @@ dev:
 test:
 	cargo test --workspace
 
+lint-shell:
+	shellcheck -x scripts/*.sh scripts/delete-merged-branch apps/desktop/tests/run.sh
+	shellcheck -s sh .husky/pre-commit .husky/pre-push
+
 test-openwrt:
 	shellcheck -s sh apps/openwrt/files/proton-pack apps/openwrt/files/proton-pack.defaults apps/openwrt/files/proton-pack.iface apps/openwrt/tests/bin/*
 	shellcheck -s sh -e SC2034,SC2317 apps/openwrt/files/proton-pack.init
 	shellcheck apps/openwrt/tests/run.sh
 	bash apps/openwrt/tests/run.sh
 
-check:
+check: lint-shell
 	cargo fmt --all
 	pnpm check:fix:all
 	pnpm check:markdown:fix

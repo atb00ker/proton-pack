@@ -17,6 +17,8 @@ One version covers the whole repository. Change all of these together, in one co
 | --- | --- |
 | `Cargo.toml` | `[workspace.package] version` (every workspace crate inherits it) |
 | `Cargo.lock` | Refreshed by `cargo check --workspace` after the change above; commit it |
+| `apps/openwrt/Makefile` | `PKG_VERSION` in the OpenWrt package manifest |
+| `apps/api/src/routes/docs.rs` | The OpenAPI version and its version test |
 | `package.json` | `"version"` of the root workspace package |
 | `CHANGELOG.md` | Rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` and add a fresh empty `## [Unreleased]` above it; update the compare links at the bottom if the file has them |
 | `README.md`, `docs/`, `deploy/` | Any place that names the current version, such as an example image tag |

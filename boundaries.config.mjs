@@ -69,6 +69,23 @@ export default {
         "proton-pack-contracts",
         "proton-pack-logger",
         "proton-pack-middleware",
+        "proton-pack-wireguard",
+        "axum",
+        "utoipa",
+      ],
+    },
+    {
+      name: "desktop-no-server-infrastructure",
+      severity: "error",
+      comment:
+        "the desktop uses shared contracts, domain types and file helpers without a server adapter",
+      from: "proton-pack-desktop",
+      to: [
+        "proton-pack-api",
+        "proton-pack-logger",
+        "proton-pack-middleware",
+        "proton-pack-proton",
+        "proton-pack-wireguard",
         "axum",
         "utoipa",
       ],
