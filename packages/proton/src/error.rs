@@ -25,6 +25,8 @@ pub enum ProtonError {
     Marked(#[source] std::io::Error),
     #[error("proton.control.endpoint.invalid")]
     ControlEndpoint,
+    #[error("proton.api.response.invalid")]
+    Response(#[source] serde_json::Error),
     #[error("proton.session.file.failed")]
     File(#[source] std::io::Error),
     #[error("proton.session.file.invalid")]
@@ -44,7 +46,7 @@ impl ProtonError {
     /// or a rate limit.
     pub fn is_temporary(&self) -> bool {
         match self {
-            Self::Http(_) | Self::Marked(_) | Self::RateLimited { .. } => true,
+            Self::Http(_) | Self::Marked(_) | Self::Response(_) | Self::RateLimited { .. } => true,
             Self::Api { status, .. } => *status == 429 || *status >= 500,
             _ => false,
         }
@@ -75,6 +77,7 @@ impl ProtonError {
             Self::Srp(reason) => format!("The Proton sign-in exchange failed: {reason}."),
             Self::Unauthorized => "Proton no longer accepts the stored session.".to_owned(),
             Self::Http(_) | Self::Marked(_) => "Proton could not be reached.".to_owned(),
+            Self::Response(_) => "Proton sent an unreadable response.".to_owned(),
             Self::ControlEndpoint => {
                 "Tunnel mode needs a Proton HTTPS endpoint on port 443.".to_owned()
             }
@@ -109,7 +112,7 @@ impl From<ProtonError> for DomainError {
             ProtonError::Unauthorized => {
                 DomainError::business_rule(error.explain(), "SESSION_EXPIRED")
             }
-            ProtonError::Http(_) | ProtonError::Marked(_) => {
+            ProtonError::Http(_) | ProtonError::Marked(_) | ProtonError::Response(_) => {
                 DomainError::business_rule(error.explain(), "PROTON_UNREACHABLE")
             }
             ProtonError::File(_)
