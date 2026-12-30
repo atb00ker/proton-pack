@@ -25,6 +25,10 @@ pub enum ProtonError {
     Marked(#[source] std::io::Error),
     #[error("proton.control.endpoint.invalid")]
     ControlEndpoint,
+    #[error("proton.session.refresh.task.failed")]
+    RefreshTask(#[source] tokio::task::JoinError),
+    #[error("proton.session.stopping")]
+    Stopping,
     #[error("proton.api.response.invalid")]
     Response(#[source] serde_json::Error),
     #[error("proton.session.file.failed")]
@@ -46,7 +50,12 @@ impl ProtonError {
     /// or a rate limit.
     pub fn is_temporary(&self) -> bool {
         match self {
-            Self::Http(_) | Self::Marked(_) | Self::Response(_) | Self::RateLimited { .. } => true,
+            Self::Http(_)
+            | Self::Marked(_)
+            | Self::Response(_)
+            | Self::RateLimited { .. }
+            | Self::Stopping
+            | Self::RefreshTask(_) => true,
             Self::Api { status, .. } => *status == 429 || *status >= 500,
             _ => false,
         }
@@ -77,6 +86,8 @@ impl ProtonError {
             Self::Srp(reason) => format!("The Proton sign-in exchange failed: {reason}."),
             Self::Unauthorized => "Proton no longer accepts the stored session.".to_owned(),
             Self::Http(_) | Self::Marked(_) => "Proton could not be reached.".to_owned(),
+            Self::Stopping => "The broker is shutting down.".to_owned(),
+            Self::RefreshTask(_) => "The broker could not refresh the Proton session.".to_owned(),
             Self::Response(_) => "Proton sent an unreadable response.".to_owned(),
             Self::ControlEndpoint => {
                 "Tunnel mode needs a Proton HTTPS endpoint on port 443.".to_owned()
@@ -112,7 +123,11 @@ impl From<ProtonError> for DomainError {
             ProtonError::Unauthorized => {
                 DomainError::business_rule(error.explain(), "SESSION_EXPIRED")
             }
-            ProtonError::Http(_) | ProtonError::Marked(_) | ProtonError::Response(_) => {
+            ProtonError::Http(_)
+            | ProtonError::Marked(_)
+            | ProtonError::Response(_)
+            | ProtonError::Stopping
+            | ProtonError::RefreshTask(_) => {
                 DomainError::business_rule(error.explain(), "PROTON_UNREACHABLE")
             }
             ProtonError::File(_)

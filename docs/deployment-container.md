@@ -152,4 +152,4 @@ Probe the server from the host, or run the built-in check in the container. The 
 | Proton session and server list | `GET /v1/status` with a client token |
 | Tunnel state and traffic | `GET /v1/tunnel` with the administrator token |
 
-On `SIGTERM` the server stops accepting connections, gives in-flight requests 8 seconds to finish and drops the rest. `docker stop` kills a container after 10 seconds, so raise its `--time` together with `Limits::shutdown` in `apps/api/src/helpers/serve.rs`.
+On `SIGTERM` the server stops accepting connections, gives HTTP requests up to 8 seconds to finish, and waits for an active Proton session refresh to finish and save its tokens. Allow additional time before a forced stop when a slow Proton request is in progress.

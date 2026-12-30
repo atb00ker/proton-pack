@@ -62,6 +62,7 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
         config,
         app,
         vpn,
+        provider,
         tunnel,
     } = context;
     let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
@@ -103,15 +104,14 @@ async fn serve(context: ApiContext) -> Result<(), BoxError> {
 
     // The interface stays: containers that joined this network keep a tunnel that holds
     // their traffic instead of a route around it.
-    maintenance.abort();
-    if let Some(clients) = clients {
-        clients.abort();
-        _ = clients.await;
+    for producer in [Some(maintenance), clients, Some(health), watcher]
+        .into_iter()
+        .flatten()
+    {
+        producer.abort();
+        _ = producer.await;
     }
-    health.abort();
-    if let Some(watcher) = watcher {
-        watcher.abort();
-    }
+    provider.shutdown().await;
     tracing::info!("api.server.stopped");
     result.map_err(Into::into)
 }
