@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, SystemTime};
 
 use reqwest::{Method, StatusCode};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -130,33 +131,39 @@ impl ProtonApi {
             let response = transport.send(marked).await.map_err(ProtonError::Marked)?;
             let status = response.status();
             check_status(status, response.headers())?;
-            let value = serde_json::from_slice(response.body())
-                .map_err(|error| ProtonError::Marked(io::Error::other(error)))?;
-            return decode(status, value);
+            return decode(status, response.body());
         }
 
         let response = request.send().await.map_err(ProtonError::Http)?;
         let status = response.status();
         check_status(status, response.headers())?;
-        let value = response.json().await.map_err(ProtonError::Http)?;
-        decode(status, value)
+        let bytes = response.bytes().await.map_err(ProtonError::Http)?;
+        decode(status, &bytes)
     }
 }
 
-fn decode<T: DeserializeOwned>(status: StatusCode, value: Value) -> Result<T, ProtonError> {
-    let code = value.get("Code").and_then(Value::as_i64).unwrap_or(0);
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ResponseStatus<'a> {
+    code: Option<i64>,
+    #[serde(borrow)]
+    error: Option<std::borrow::Cow<'a, str>>,
+}
+
+fn decode<T: DeserializeOwned>(status: StatusCode, bytes: &[u8]) -> Result<T, ProtonError> {
+    let summary: ResponseStatus<'_> =
+        serde_json::from_slice(bytes).map_err(ProtonError::Response)?;
+    let code = summary.code.unwrap_or(0);
     if !status.is_success() || !matches!(code, 1000 | 1001) {
         return Err(ProtonError::Api {
             status: status.as_u16(),
             code,
-            message: value
-                .get("Error")
-                .and_then(Value::as_str)
-                .unwrap_or("no message")
-                .to_owned(),
+            message: summary
+                .error
+                .map_or_else(|| "no message".to_owned(), |message| message.into_owned()),
         });
     }
-    serde_json::from_value(value).map_err(ProtonError::Json)
+    serde_json::from_slice(bytes).map_err(ProtonError::Response)
 }
 
 fn check_status(
@@ -189,6 +196,25 @@ fn retry_after(value: &str, now: SystemTime) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_response_status_before_the_payload() {
+        #[derive(Deserialize)]
+        struct Body {
+            values: Vec<u8>,
+        }
+        let body: Body =
+            decode(StatusCode::OK, br#"{"Code":1001,"values":[3,4]}"#).expect("success");
+        assert_eq!(body.values, [3, 4]);
+        assert!(matches!(
+            decode::<Body>(StatusCode::OK, br#"{"Code":8002,"Error":"refused"}"#),
+            Err(ProtonError::Api { code: 8002, .. })
+        ));
+        assert!(matches!(
+            decode::<Body>(StatusCode::OK, br#"{"Code":1000,"values":false}"#),
+            Err(ProtonError::Response(_))
+        ));
+    }
 
     #[test]
     fn understands_seconds_and_dates_in_retry_after() {
