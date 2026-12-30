@@ -58,6 +58,23 @@ direct DNS are blocked while Proton is on. The host can still reach directly att
 networks and Tailscale peers. Ordinary routing returns after `off`. Turn Proton off before
 disabling and removing both units.
 
+### Update or Remove
+
+Build the new binary from the trusted checkout. Turn off the running desktop client before
+replacing the binary and the systemd units. Reload systemd, restart the service and turn Proton
+back on if desired. Keep `/etc/proton-pack/desktop.json`, the token and private key it references,
+and `/var/lib/proton-pack-desktop` in a private backup if you plan to restore the enrollment.
+
+To uninstall, run `proton-pack-desktop off` first and confirm `status` reports `enabled: false`.
+Then disable both services and remove the binaries and unit files you installed.
+
+```sh
+sudo systemctl disable --now proton-pack-desktop.service proton-pack-desktop-guard.service
+sudo rm /etc/systemd/system/proton-pack-desktop.service \
+  /etc/systemd/system/proton-pack-desktop-guard.service /usr/local/bin/proton-pack-desktop
+sudo systemctl daemon-reload
+```
+
 ### Local Control
 
 Authorized users can send a single UTF-8 JSON request followed by a newline to
