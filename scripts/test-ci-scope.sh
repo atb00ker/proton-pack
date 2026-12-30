@@ -46,6 +46,12 @@ expect push "$(git rev-parse HEAD^)" 'true false false false'
 touch apps/api/Dockerfile
 commit
 expect push "$(git rev-parse HEAD^)" 'true false true false'
+mkdir -p packages/proton/src scripts
+for path in packages/proton/src/api.rs packages/proton/src/provider.rs scripts/test-catalog-memory.py; do
+  touch "$path"
+  commit
+  expect pull_request "$(git rev-parse HEAD^)" 'true false true false'
+done
 touch biome.json
 commit
 expect push "$(git rev-parse HEAD^)" 'false true false false'
