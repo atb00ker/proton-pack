@@ -115,6 +115,13 @@ impl Desktop {
             ..Desired::default()
         });
 
+        // The boot guard must report failures to systemd. The foreground service must
+        // still accept off if a routing conflict leaves only the nftables guard installed.
+        if desired.enabled
+            && let Err(error) = Network::hold_before_config()
+        {
+            failure = Some(error.to_string());
+        }
         let configured = || -> Result<_, BoxError> {
             let (broker, key, address) = crate::config(settings)?;
             let address = address.ok_or("The Linux service needs the broker's IPv4 address.")?;
@@ -425,7 +432,6 @@ pub async fn serve(settings: &Path, socket: PathBuf, stored: PathBuf) -> Result<
     // Bind exclusively before touching persistent routing and state.
     let listener = bind_socket(&socket)?;
     let _socket_guard = SocketGuard(socket);
-    guard_at_start(&stored)?;
     let mut desktop = Desktop::new(settings, stored);
     let mut previous = None;
     desktop.status().report(&mut previous, None);
