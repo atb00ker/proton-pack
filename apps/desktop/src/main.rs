@@ -11,6 +11,9 @@ use std::process::ExitCode;
 use defguard_wireguard_rs::key::Key;
 use proton_pack_core::BoxError;
 use serde::Deserialize;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
 
 use crate::broker::Broker;
@@ -93,6 +96,15 @@ async fn local(request: &Request) -> Result<(), BoxError> {
 }
 
 async fn run() -> Result<(), BoxError> {
+    let output = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(io::stderr);
+    let targets = Targets::new().with_target("proton_pack_", tracing::Level::INFO);
+    tracing_subscriber::registry()
+        .with(output)
+        .with(targets)
+        .try_init()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [operation, path] if operation == "key" => {
@@ -140,6 +152,10 @@ async fn run() -> Result<(), BoxError> {
 async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.is::<broker::Error>() => {
+            tracing::error!(reason = %error, "desktop.broker.failed");
+            ExitCode::FAILURE
+        }
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "{error}");
             ExitCode::FAILURE

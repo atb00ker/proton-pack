@@ -36,8 +36,14 @@ struct Desired {
 impl Desired {
     fn load(stored: &Path) -> Result<Self, BoxError> {
         match std::fs::read(stored) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| "The desktop state file is damaged. Use off to reset it.".into()),
+            Ok(bytes) => {
+                let damaged = "The desktop state file is damaged. Use off to reset it.";
+                let saved: Self = serde_json::from_slice(&bytes).map_err(|_| damaged)?;
+                if crate::country(saved.country.as_deref()).map_err(|_| damaged)? != saved.country {
+                    return Err(damaged.into());
+                }
+                Ok(saved)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(format!("Cannot read the desktop state ({error}).").into()),
         }
@@ -57,6 +63,37 @@ pub enum Request {
 struct Enrollment {
     broker: Broker,
     key: Key,
+}
+
+#[derive(PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    version: u8,
+    enabled: bool,
+    routed: bool,
+    country: Option<String>,
+    server: Option<String>,
+    server_country: Option<String>,
+    certificate_expires_at: Option<i64>,
+    failure: Option<String>,
+}
+
+impl Status {
+    fn report(self, previous: &mut Option<Self>, uid: Option<u32>) {
+        if previous.as_ref() == Some(&self) {
+            return;
+        }
+        tracing::info!(
+            uid,
+            enabled = self.enabled,
+            routed = self.routed,
+            country = self.country.as_deref(),
+            expires_at = self.certificate_expires_at,
+            failure = self.failure.as_deref(),
+            "desktop.state.changed"
+        );
+        *previous = Some(self);
+    }
 }
 
 struct Desktop {
@@ -237,32 +274,50 @@ impl Desktop {
         }
     }
 
-    fn status(&self) -> Value {
+    fn status(&self) -> Status {
         let grant = self.grant.as_ref();
-        json!({
-            "version": 1,
-            "enabled": self.desired.enabled,
-            "routed": self.desired.enabled && grant.is_some_and(|grant| self.network.up(grant)),
-            "country": self.desired.country,
-            "server": grant.map(|grant| grant.data.server_name.as_str()),
-            "serverCountry": grant.map(|grant| grant.data.country.as_str()),
-            "certificateExpiresAt": grant.map(|grant| grant.certificate_expires_at),
-            "failure": self.failure,
-        })
+        Status {
+            version: 1,
+            enabled: self.desired.enabled,
+            routed: self.desired.enabled && grant.is_some_and(|grant| self.network.up(grant)),
+            country: self.desired.country.clone(),
+            server: grant.map(|grant| grant.data.server_name.clone()),
+            server_country: grant.map(|grant| grant.data.country.clone()),
+            certificate_expires_at: grant.map(|grant| grant.certificate_expires_at),
+            failure: self.failure.clone(),
+        }
     }
 
-    async fn handle(&mut self, request: Request) -> Result<Value, BoxError> {
-        if !matches!(request, Request::Off | Request::Status) {
-            self.enrollment()?;
+    async fn select_country(&mut self, country: Option<String>) -> Result<(), BoxError> {
+        let country = crate::country(country.as_deref())?;
+        let (grant, peer) = self
+            .enrollment()?
+            .broker
+            .peer(country.as_deref(), None)
+            .await?;
+        if self.desired.enabled {
+            self.last_attempt = now();
+            let result = self.install(grant, peer);
+            self.failure = result.as_ref().err().map(ToString::to_string);
+            result
+        } else {
+            self.set_desired(Desired {
+                enabled: false,
+                country,
+                peer: None,
+            })
         }
+    }
+
+    async fn handle(&mut self, request: Request) -> Result<Option<Value>, BoxError> {
         match request {
             Request::Countries => {
-                return Ok(
-                    json!({ "version": 1, "countries": self.enrollment()?.broker.countries().await? }),
-                );
+                let countries = self.enrollment()?.broker.countries().await?;
+                return Ok(Some(json!({ "version": 1, "countries": countries })));
             }
-            Request::Status => return Ok(self.status()),
+            Request::Status => {}
             Request::On => {
+                self.enrollment()?;
                 if !self.desired.enabled {
                     self.network.enable()?;
                     if let Err(error) = self.set_desired(Desired {
@@ -273,7 +328,16 @@ impl Desktop {
                         self.network.off()?;
                         return Err(error);
                     }
+                }
+                if self
+                    .grant
+                    .as_ref()
+                    .is_none_or(|grant| !self.network.up(grant))
+                {
                     self.attempt(now()).await;
+                    if let Some(error) = &self.failure {
+                        return Err(error.clone().into());
+                    }
                 }
             }
             Request::Off => {
@@ -288,19 +352,9 @@ impl Desktop {
                     self.failure = None;
                 }
             }
-            Request::Country { country } => {
-                let country = crate::country(country.as_deref())?;
-                self.set_desired(Desired {
-                    enabled: self.desired.enabled,
-                    country,
-                    peer: None,
-                })?;
-                if self.desired.enabled {
-                    self.attempt(now()).await;
-                }
-            }
+            Request::Country { country } => self.select_country(country).await?,
         }
-        Ok(self.status())
+        Ok(None)
     }
 }
 
@@ -370,11 +424,16 @@ pub async fn serve(settings: &Path, socket: PathBuf, stored: PathBuf) -> Result<
     let _socket_guard = SocketGuard(socket);
     guard_at_start(&stored)?;
     let mut desktop = Desktop::new(settings, stored);
+    let mut previous = None;
+    desktop.status().report(&mut previous, None);
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = interval.tick() => desktop.check().await,
+            _ = interval.tick() => {
+                desktop.check().await;
+                desktop.status().report(&mut previous, None);
+            }
             accepted = listener.accept() => {
                 let (mut stream, _) = accepted?;
                 let outcome = match read_line(&mut stream, MAX_REQUEST, IO_TIMEOUT).await {
@@ -384,10 +443,20 @@ pub async fn serve(settings: &Path, socket: PathBuf, stored: PathBuf) -> Result<
                     },
                     Err(error) => Err(error),
                 };
+                let uid = stream.peer_cred().ok().map(|peer| peer.uid());
+                let status = desktop.status();
                 let response = match outcome {
-                    Ok(result) => json!({ "ok": true, "result": result }),
-                    Err(error) => json!({ "ok": false, "error": error.to_string() }),
+                    Ok(Some(result)) => json!({ "ok": true, "result": result }),
+                    Ok(None) => json!({ "ok": true, "result": status }),
+                    Err(error) => {
+                        let reason = error.to_string();
+                        if status.failure.as_ref() != Some(&reason) {
+                            tracing::warn!(uid, reason, "desktop.control.refused");
+                        }
+                        json!({ "ok": false, "error": reason })
+                    }
                 };
+                status.report(&mut previous, uid);
                 let _ = write_line(&mut stream, &response).await;
             }
         }

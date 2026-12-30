@@ -205,12 +205,24 @@ fi
 desk status | grep -q '"enabled":false' || fail "Rejected activation reported itself as enabled"
 in_desktop ip -4 rule del pref 5290 lookup main
 desk country ch >/dev/null
+if desk country zz >/dev/null 2>&1; then fail "Accepted a country the broker refused"; fi
+desk status | grep -q '"country":"CH"' || fail "Saved a refused country while disabled"
 desk countries | grep -q '"CH"' || fail "The local control did not list Switzerland"
 nft reset counter inet desktop_fixture direct >/dev/null
 desk on >/dev/null || fail "Enable refused"
 wait_for 15 tunneled || fail "Real WireGuard did not carry traffic"
 nft list counter inet desktop_fixture tunneled | grep -Eq 'packets [1-9][0-9]*' || fail "The public probe did not enter through WireGuard"
 desk status | grep -q '"routed":true' || fail "Desktop status did not show a live route"
+desk country ch >/dev/null || fail "Could not repeat the current country"
+if desk country zz >/dev/null 2>&1; then fail "Country command hid the broker error"; fi
+desk status | grep -q '"country":"CH"' || fail "Lost the selected country"
+desk status | grep -q '"routed":true' || fail "Rejected selection dropped the tunnel"
+grep -q 'desktop.state.changed.*uid=0' "$work/desktop.log" || fail "No control user in the service log"
+grep -q 'desktop.control.refused' "$work/desktop.log" || fail "Missing broker refusal log"
+if grep -Fqf "$work/token" "$work/desktop.log"; then
+  echo "FAIL: Token in service log" >&2
+  exit 1
+fi
 in_desktop resolvectl dns protonpack0 | grep -q '10.2.0.1' || fail "Tunnel DNS was not configured"
 in_desktop resolvectl domain protonpack0 | grep -q '~\.' || fail "Tunnel DNS lacks a default domain"
 in_desktop resolvectl query --type=A internet.fixture.test | grep -q '198.19.34.99' ||

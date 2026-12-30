@@ -1,5 +1,7 @@
 //! A client of the broker's existing registration and signed peer protocol.
 
+use std::error::Error as StdError;
+use std::io;
 use std::net::{IpAddr, SocketAddrV4};
 use std::time::Duration;
 
@@ -24,8 +26,12 @@ pub enum Error {
     InvalidPublicKey,
     #[error("Could not generate the broker challenge.")]
     Random,
-    #[error("Could not reach the Proton Pack broker.")]
-    Unavailable,
+    #[error("{reason}")]
+    Unavailable {
+        reason: &'static str,
+        #[source]
+        source: reqwest::Error,
+    },
     #[error("The broker refused the request (HTTP {0}).")]
     Refused(u16),
     #[error("The broker response is too large or could not be decoded.")]
@@ -38,6 +44,51 @@ pub enum Error {
     Expired,
     #[error("The signed peer has invalid WireGuard settings.")]
     InvalidPeer,
+}
+
+impl Error {
+    fn transport(source: reqwest::Error) -> Self {
+        let reason = if source.is_dns() {
+            "Could not resolve the broker hostname. Check the name and DNS settings."
+        } else if source.is_timeout() {
+            "The broker request timed out."
+        } else if source.is_connect() {
+            connection_reason(&source)
+        } else if source.is_builder() {
+            "Could not prepare the broker request. Check the client settings."
+        } else {
+            "The broker connection failed before a reply arrived."
+        };
+        Self::Unavailable {
+            reason,
+            source: source.without_url(),
+        }
+    }
+}
+
+fn connection_reason(mut error: &(dyn StdError + 'static)) -> &'static str {
+    loop {
+        if let Some(cause) = error.downcast_ref::<io::Error>() {
+            match cause.kind() {
+                io::ErrorKind::ConnectionRefused => {
+                    return "The broker refused the connection. Check the port and service.";
+                }
+                io::ErrorKind::InvalidData => {
+                    return "The TLS connection failed. Check the broker certificate and hostname.";
+                }
+                _ => {}
+            }
+            // hyper-rustls wraps the TLS I/O error. Error::source skips the inner I/O kind.
+            if let Some(inner) = cause.get_ref() {
+                error = inner;
+                continue;
+            }
+        }
+        let Some(source) = error.source() else {
+            return "Could not connect to the broker. Check the network and broker address.";
+        };
+        error = source;
+    }
 }
 
 struct PinnedKey {
@@ -124,7 +175,7 @@ impl Broker {
         url.path_segments_mut()
             .map_err(|()| Error::InvalidUrl)?
             .pop_if_empty();
-        let http = builder.build().map_err(|_| Error::Unavailable)?;
+        let http = builder.build().map_err(Error::transport)?;
         Ok(Self {
             http,
             url,
@@ -229,7 +280,7 @@ impl Broker {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(Error::transport)?;
         if !response.status().is_success() {
             return Err(Error::Refused(response.status().as_u16()));
         }
@@ -294,6 +345,14 @@ mod tests {
             signed_payload,
             signature,
         }
+    }
+
+    #[test]
+    fn distinguishes_certificate_failures_from_closed_ports() {
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let invalid = io::Error::other(io::Error::from(io::ErrorKind::InvalidData));
+        assert!(connection_reason(&refused).contains("port"));
+        assert!(connection_reason(&invalid).contains("certificate"));
     }
 
     #[tokio::test]
