@@ -65,7 +65,7 @@ impl Desktop {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Desired::default(),
             Err(error) => return Err(error.into()),
         };
-        let network = Network { broker: address };
+        let mut network = Network::new(address);
         if desired.enabled {
             network.hold()?;
         } else {
@@ -133,6 +133,14 @@ impl Desktop {
 
     async fn check(&mut self) {
         if !self.desired.enabled {
+            return;
+        }
+        let current_grant = self
+            .grant
+            .as_ref()
+            .filter(|grant| self.desired.country == grant.requested_country);
+        if let Err(error) = self.network.recover(current_grant) {
+            self.failure = Some(error.to_string());
             return;
         }
         let current = now();

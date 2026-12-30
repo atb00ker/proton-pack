@@ -51,7 +51,10 @@ also prevents the network manager from starting.
 Use `proton-pack-desktop on`, `off`, `status`, `countries` and `country CH`. Use
 `country any` for the broker's preferred server. The service remembers the enabled state and
 country. An enabled status reports the user's intent. The separate `routed` field reports a
-recent WireGuard handshake, a valid certificate and the presence of the tunnel route and guard.
+recent WireGuard handshake, a valid certificate, the tunnel route and both traffic protections.
+While enabled, the service restores its nftables guard if it changes. An independent IPv6
+policy denies public destinations. If the host already forwards traffic for other devices,
+the guard also limits their egress to the tunnel and permitted local destinations.
 If the broker is unreachable, the current tunnel can run until its signed deadline. Public
 IPv4 stays blocked when the tunnel is unavailable or the deadline passes. Public IPv6 and
 direct DNS are blocked while Proton is on. The host can still reach directly attached private

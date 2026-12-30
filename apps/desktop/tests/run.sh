@@ -69,6 +69,8 @@ ip link set lo up
 attach desktop 192.168.77
 ip -6 addr add fd21:1::1/64 dev host-desktop nodad
 ip -n desktop -6 addr add fd21:1::2/64 dev eth0 nodad
+ip -n desktop -6 route add default via fd21:1::1
+in_desktop ip -6 route get 2001:db8:34::1 >/dev/null || fail "No direct IPv6 route baseline"
 ip addr add 198.19.34.99/32 dev lo
 ip addr add 198.19.34.100/32 dev lo
 in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "No direct baseline"
@@ -189,6 +191,7 @@ desk status | grep -q '"enabled":false' || fail "Rejected activation reported it
 in_desktop ip -4 rule del pref 5290 lookup main
 desk country ch >/dev/null
 desk countries | grep -q '"CH"' || fail "The local control did not list Switzerland"
+nft reset counter inet desktop_fixture direct >/dev/null
 desk on >/dev/null || fail "Enable refused"
 wait_for 15 tunneled || fail "Real WireGuard did not carry traffic"
 nft list counter inet desktop_fixture tunneled | grep -Eq 'packets [1-9][0-9]*' || fail "The public probe did not enter through WireGuard"
@@ -199,6 +202,19 @@ in_desktop resolvectl query --type=A internet.fixture.test | grep -q '198.19.34.
   fail "The host resolver could not reach Proton DNS"
 private_paths
 forwarding_policy
+
+# The IPv6 policy and the nftables guard have separate lifecycles.
+in_desktop ip -6 rule show pref 5303 | grep -q 'iif lo unreachable' ||
+  fail "Missing independent IPv6 policy"
+if in_desktop ip -6 route get 2001:db8:34::1 >/dev/null 2>&1; then
+  fail "Public IPv6 has a direct route while the service is enabled"
+fi
+in_desktop nft delete table inet proton_pack_desktop
+guard_ready() {
+  in_desktop nft list chain inet proton_pack_desktop forward 2>/dev/null | grep -q 'policy drop'
+}
+wait_for 12 guard_ready || fail "The service did not restore its traffic guard"
+desk status | grep -q '"routed":true' || fail "The restored guard did not preserve the live tunnel"
 
 # The public fixture address still answers on the direct uplink after the peer disappears.
 peer_key=$(wg pubkey < "$work/desktop.key")
@@ -227,6 +243,7 @@ wg set wg-peer peer "$peer_key" allowed-ips 10.2.0.2/32
 start_desktop
 wait_for 65 tunneled || fail "Stored enabled state did not recover after restart"
 desk off >/dev/null || fail "Disable refused"
+in_desktop ip -6 route get 2001:db8:34::1 >/dev/null || fail "Disable failed to restore IPv6 routing"
 client_ping 198.19.34.99 || fail "Disable failed to restore forwarded routing"
 in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "Disable failed to restore direct routing"
 nft list counter inet desktop_fixture direct | grep -Eq 'packets [1-9][0-9]*' || fail "Traffic did not return to the direct path"
