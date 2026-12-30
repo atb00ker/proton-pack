@@ -1,28 +1,28 @@
 #!/bin/sh
-# The watcher settings and saved state share $FAKE/uci. Committed network and
-# firewall records use their own files, including the private copies.
+# Committed packages use their own files, including the private copies.
 config="$PROTONPACK_UCI_CONFIG_DIR"
+state=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 		-q) shift ;;
 		-c) config=$2; shift 2 ;;
-		-C | -P | -t) shift 2 ;;
+		-P) state=1; shift 2 ;;
+		-C | -t) shift 2 ;;
 		*) break ;;
 	esac
 done
 command=$1
 target=$2
 package=${target%%.*}
-case "$package" in
-	network | firewall | network_* | firewall_*)
-		db="$config/$package"
-		# A private copy's records keep their original names in the fake store.
-		target="${package%%_*}${target#"$package"}"
-		;;
-	*) db="$FAKE/uci" ;;
-esac
-touch "$db"
+db="$config/$package"
+# A private copy's records keep their original names in the fake store.
+target="${package%%_*}${target#"$package"}"
 staged="$FAKE/staged/$package"
+if [ "$state" = 1 ]; then
+	db="$FAKE/state"
+	staged="$FAKE/state-staged"
+fi
+touch "$db"
 case "$command" in
 	get)
 		set -- "$db"

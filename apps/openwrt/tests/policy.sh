@@ -14,6 +14,7 @@ export PATH="$FAKE/bin:$here/bin:$PATH"
 export PROTONPACK_UCI_CONFIG_DIR="$FAKE/etc/config"
 export PROTONPACK_RUN_DIR="$FAKE/run"
 export PROTONPACK_STATE_DIR="$FAKE/persistent"
+export PROTONPACK_UPTIME_FILE="$FAKE/uptime"
 children=()
 cleanup() {
   for child in "${children[@]}"; do
@@ -35,7 +36,7 @@ expect() {
 mkdir -p "$PROTONPACK_UCI_CONFIG_DIR" "$FAKE/answers" "$FAKE/bin"
 printf '%s\n' 'network.guest=interface' 'network.lan=interface' >"$PROTONPACK_UCI_CONFIG_DIR/network"
 printf '%s\n' 'firewall.@zone[0].name=visitors' 'firewall.@zone[0].network=guest' >"$PROTONPACK_UCI_CONFIG_DIR/firewall"
-cat >"$FAKE/uci" <<'CONFIG'
+cat >"$PROTONPACK_UCI_CONFIG_DIR/proton-pack" <<'CONFIG'
 proton-pack.main.enabled=1
 proton-pack.main.source=guest
 proton-pack.main.local_prefix=203.0.113.0/24 2001:db8:20::/64
@@ -53,8 +54,8 @@ cat >"$FAKE/interfaces.json" <<'JSON'
 JSON
 
 # Redirect the package's installed paths into the fixture; the hooks run as POSIX scripts.
-: >"$PROTONPACK_UCI_CONFIG_DIR/proton-pack"
-sed 's,/etc/,./etc/,g' "$files/proton-pack.defaults" >"$FAKE/defaults"
+ln -s "$files/proton-pack" "$FAKE/bin/proton-pack"
+sed -e 's,/etc/,./etc/,g' -e 's,/usr/sbin/proton-pack,proton-pack,g' "$files/proton-pack.defaults" >"$FAKE/defaults"
 (cd "$FAKE" && sh defaults)
 expect network.proton interface
 expect network.proton.proto wireguard
@@ -99,7 +100,6 @@ diff -u - "$PROTONPACK_RUN_DIR/fw4-dns6.nft" <<'RULE'
 iifname $protonpack_source meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 reject with icmpv6 type admin-prohibited
 RULE
 
-ln -s "$files/proton-pack" "$FAKE/bin/proton-pack"
 sed 's,/usr/sbin/proton-pack,proton-pack,g' "$files/proton-pack.iface" >"$FAKE/iface"
 sed '/^delete table inet proton_pack_router$/d' "$FAKE/guard" >"$FAKE/initial-guard.nft"
 for action in ifup ifupdate ifdown; do
@@ -112,8 +112,10 @@ done
 uci set 'network.protonpack_server.description=NL#1'
 printf '0\n' >"$FAKE/handshake"
 printf '1000\n' >"$FAKE/now"
+printf '1000.00 0.00\n' >"$PROTONPACK_UPTIME_FILE"
 sh "$files/proton-pack" check
 printf '1029\n' >"$FAKE/now"
+printf '1029.00 0.00\n' >"$PROTONPACK_UPTIME_FILE"
 sh "$files/proton-pack" check
 [[ ! -e "$FAKE/requests" ]] || fail 'switched peers before the handshake grace period expired'
 # The router URL-encodes # as %23. The fake broker maps % to an underscore.
@@ -122,6 +124,7 @@ cat >"$FAKE/answers/_v1_peer_avoid_NL_231" <<'PEER'
 {"data":{"serverName":"NL#2","country":"NL","endpoint":"198.51.100.2:51820","serverPublicKey":"key-NL-2"}}
 PEER
 printf '1030\n' >"$FAKE/now"
+printf '1030.00 0.00\n' >"$PROTONPACK_UPTIME_FILE"
 sh "$files/proton-pack" check
 expect network.protonpack_server.description 'NL#2'
 grep -Fxq '/v1/peer?avoid=NL%231' "$FAKE/requests" || fail 'rotation did not avoid the silent peer'
