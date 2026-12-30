@@ -473,6 +473,39 @@ expect_eq "$code" 0 "broker connection on protected LAN"
 expect_eq "$(grep -c 'rule add pref 5290' "$FAKE/log")" 3 "unchanged broker rules"
 echo 1005 >"$FAKE/handshake"
 echo 1010 >"$FAKE/now"
+
+# A network service restart can clear the live policy without deleting runtime files.
+touch "$FAKE/local-guest"
+run refresh-routing
+expect_eq "$code" 0 "local path refresh before network restart"
+grep -q '"dst":"192.168.22.0"' "$FAKE/rules-4" || fail "missing IPv4 local rule"
+grep -q '"dst":"fd22::"' "$FAKE/rules-6" || fail "missing IPv6 local rule"
+cp "$FAKE/rules-4" "$FAKE/expected-rules-4"
+cp "$FAKE/rules-6" "$FAKE/expected-rules-6"
+operator_rule='{"priority":5300,"iif":"br-lan","src":"all","dst":"192.168.22.0","dstlen":24,"table":"1001","protocol":"42"}'
+printf '%s\n' "$operator_rule" >"$FAKE/rules-4"
+printf '%s\n' "$operator_rule" >>"$FAKE/expected-rules-4"
+rm "$FAKE/rules-6" "$FAKE/guard"
+run check
+expect_eq "$code" 0 "regular check repairs cleared kernel policy"
+expect_eq "$(sort "$FAKE/rules-4")" "$(sort "$FAKE/expected-rules-4")" "restored IPv4 and broker rules"
+expect_eq "$(sort "$FAKE/rules-6")" "$(sort "$FAKE/expected-rules-6")" "restored IPv6 rules"
+[ -f "$FAKE/guard" ] || fail "regular check did not restore the guard table"
+cp "$FAKE/log" "$FAKE/before"
+run check
+expect_eq "$code" 0 "regular check accepts healthy kernel policy"
+cmp -s "$FAKE/log" "$FAKE/before" || fail "regular check rewrote healthy rules"
+
+rm "$FAKE/rules-6"
+run check
+expect_eq "$code" 0 "regular check detects missing rules with guard still present"
+expect_eq "$(sort "$FAKE/rules-6")" "$(sort "$FAKE/expected-rules-6")" "restored IPv6 rules with guard present"
+
+sed -i '/forward iifname "br-lan" counter drop$/d' "$FAKE/guard"
+run check
+expect_eq "$code" 0 "regular check detects missing ingress guard with table present"
+grep -q 'forward iifname "br-lan" counter drop$' "$FAKE/guard" || fail "regular check did not restore the ingress guard"
+
 printf '192.168.11.51\n' >"$FAKE/broker-addresses"
 run check
 expect_eq "$code" 0 "broker hostname refresh during a healthy tunnel"
