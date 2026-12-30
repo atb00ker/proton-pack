@@ -10,6 +10,7 @@ use proton_pack_contracts::{CountryResponse, ListResponse, SignedPeerPayload, Si
 use proton_pack_core::{TUNNEL_ADDRESS, TUNNEL_DNS};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 const HEADER_BYTES: usize = 10;
@@ -77,6 +78,12 @@ impl PinnedKey {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct CachedPeer {
+    nonce: String,
+    response: SignedPeerResponse,
+}
+
 pub struct Broker {
     http: Client,
     url: Url,
@@ -137,7 +144,7 @@ impl Broker {
         &self,
         country: Option<&str>,
         avoid: Option<&str>,
-    ) -> Result<SignedPeerPayload, Error> {
+    ) -> Result<(SignedPeerPayload, CachedPeer), Error> {
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random).map_err(|_| Error::Random)?;
         let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -145,7 +152,17 @@ impl Broker {
         query.extend(country.map(|country| ("country", country)));
         query.extend(avoid.map(|avoid| ("avoid", avoid)));
         let response: SignedPeerResponse = self.get("peer", &query).await?;
-        self.verify_peer(&response, &nonce, country, now())
+        let grant = self.verify_peer(&response, &nonce, country, now())?;
+        Ok((grant, CachedPeer { nonce, response }))
+    }
+
+    pub fn restore(
+        &self,
+        cached: &CachedPeer,
+        country: Option<&str>,
+        current: i64,
+    ) -> Result<SignedPeerPayload, Error> {
+        self.verify_peer(&cached.response, &cached.nonce, country, current)
     }
 
     fn verify_peer(
@@ -281,6 +298,32 @@ mod tests {
             signed_payload,
             signature,
         }
+    }
+
+    #[tokio::test]
+    async fn rechecks_saved_peers_before_reuse() {
+        let (client, key, grant) = fixture();
+        let mut cached = CachedPeer {
+            nonce: grant.nonce.clone(),
+            response: signed(&key, &grant),
+        };
+        assert_eq!(
+            client.restore(&cached, Some("CH"), 399).expect("peer"),
+            grant
+        );
+        assert!(matches!(
+            client.restore(&cached, Some("CH"), 400),
+            Err(Error::Expired)
+        ));
+        assert!(matches!(
+            client.restore(&cached, None, 399),
+            Err(Error::WrongRequest)
+        ));
+        cached.response.signed_payload.push(' ');
+        assert!(matches!(
+            client.restore(&cached, Some("CH"), 399),
+            Err(Error::BadSignature)
+        ));
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::broker::{Broker, now};
+use crate::broker::{Broker, CachedPeer, now};
 use crate::network::Network;
 
 pub const SOCKET: &str = "/run/proton-pack/control.sock";
@@ -30,6 +30,8 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 struct Desired {
     enabled: bool,
     country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer: Option<CachedPeer>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -66,18 +68,29 @@ impl Desktop {
             Err(error) => return Err(error.into()),
         };
         let mut network = Network::new(address);
-        if desired.enabled {
-            network.hold()?;
+        let grant = if desired.enabled {
+            let cached = desired
+                .peer
+                .as_ref()
+                .and_then(|peer| broker.restore(peer, desired.country.as_deref(), now()).ok());
+            match cached {
+                Some(grant) if network.connect(&key, &grant).is_ok() => Some(grant),
+                _ => {
+                    network.hold()?;
+                    None
+                }
+            }
         } else {
             network.off()?;
-        }
+            None
+        };
         Ok(Self {
             desired,
             stored,
             key,
             broker,
             network,
-            grant: None,
+            grant,
             failure: None,
             last_attempt: 0,
         })
@@ -89,46 +102,60 @@ impl Desktop {
         Ok(())
     }
 
+    fn install(&mut self, grant: SignedPeerPayload, peer: CachedPeer) -> Result<(), BoxError> {
+        if self.grant.as_ref().is_some_and(|old| {
+            old.data == grant.data
+                && old.requested_country == grant.requested_country
+                && old.certificate_expires_at == grant.certificate_expires_at
+                && self.network.up(old)
+        }) {
+            return Ok(());
+        }
+        self.set_desired(Desired {
+            enabled: true,
+            country: grant.requested_country.clone(),
+            peer: Some(peer),
+        })?;
+        self.grant = None;
+        self.network.connect(&self.key, &grant)?;
+        self.grant = Some(grant);
+        Ok(())
+    }
+
     async fn attempt(&mut self, current: i64) {
         self.last_attempt = current;
-        if self
-            .grant
-            .as_ref()
-            .is_none_or(|grant| !self.network.up(grant))
+        let active = self.grant.as_ref().filter(|grant| {
+            grant.certificate_expires_at > current
+                && grant.requested_country == self.desired.country
+        });
+        if active.is_none()
             && let Err(error) = self.network.hold()
         {
             self.failure = Some(error.to_string());
             return;
         }
-        let avoid = self
-            .grant
-            .as_ref()
-            .and_then(|grant| (!self.network.up(grant)).then_some(grant.data.server_name.as_str()));
+        let stale = active.filter(|grant| !self.network.up(grant));
+        let avoid = stale.map(|grant| grant.data.server_name.as_str());
         let result = match self
             .broker
             .peer(self.desired.country.as_deref(), avoid)
             .await
         {
-            Ok(grant) => {
-                let current = self.grant.take();
-                match current.filter(|old| {
-                    old.data == grant.data
-                        && old.certificate_expires_at == grant.certificate_expires_at
-                        && self.network.up(old)
-                }) {
-                    Some(_) => Ok(grant),
-                    None => self.network.connect(&self.key, &grant).map(|()| grant),
+            Ok((grant, peer)) => self.install(grant, peer),
+            Err(error) => {
+                // A failed refresh must not strand a live, signed peer behind a closed guard.
+                if let Some(grant) = stale
+                    && now() < grant.certificate_expires_at
+                    && !self.network.up(grant)
+                    && let Err(error) = self.network.connect(&self.key, grant)
+                {
+                    self.failure = Some(error.to_string());
+                    return;
                 }
+                Err(error.into())
             }
-            Err(error) => Err(error.into()),
         };
-        match result {
-            Ok(grant) => {
-                self.grant = Some(grant);
-                self.failure = None;
-            }
-            Err(error) => self.failure = Some(error.to_string()),
-        }
+        self.failure = result.err().map(|error| error.to_string());
     }
 
     async fn check(&mut self) {
@@ -189,6 +216,7 @@ impl Desktop {
                     if let Err(error) = self.set_desired(Desired {
                         enabled: true,
                         country: self.desired.country.clone(),
+                        peer: None,
                     }) {
                         self.network.off()?;
                         return Err(error);
@@ -200,6 +228,7 @@ impl Desktop {
                 self.set_desired(Desired {
                     enabled: false,
                     country: self.desired.country.clone(),
+                    peer: None,
                 })?;
                 self.network.off()?;
                 self.grant = None;
@@ -210,6 +239,7 @@ impl Desktop {
                 self.set_desired(Desired {
                     enabled: self.desired.enabled,
                     country,
+                    peer: None,
                 })?;
                 if self.desired.enabled {
                     self.attempt(now()).await;

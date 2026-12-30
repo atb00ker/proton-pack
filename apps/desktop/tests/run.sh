@@ -152,9 +152,13 @@ printf '%s\n' '{"uid":"fixture","accessToken":"disposable-access-token","refresh
 export ENVIRONMENT=local STATE_DIR="$work/broker" PORT=13686 HOST=127.0.0.1
 export PROTONPACK_ADMIN_TOKEN_FILE="$work/admin" PROTON_API_URL=http://127.0.0.1:13685
 export SSL_CERT_FILE="$work/ca.crt"
-"$broker_bin" >"$work/broker.log" 2>&1 &
-pids+=("$!")
-wait_for 15 grep -q 'api.servers.refreshed' "$work/broker.log" || fail "Broker catalog unavailable"
+start_broker() {
+  "$broker_bin" >"$work/broker.log" 2>&1 &
+  broker=$!
+  pids+=("$broker")
+  wait_for 15 grep -q 'api.servers.refreshed' "$work/broker.log" || fail "Broker catalog unavailable"
+}
+start_broker
 "$broker_bin" clients add desktop "$("$desktop_bin" key "$work/desktop.key")" > "$work/token"
 cat > "$work/desktop.json" <<JSON
 {"brokerUrl":"https://broker.fixture.test:13687","brokerAddress":"192.168.77.1",
@@ -230,6 +234,12 @@ guard_ready() {
 wait_for 12 guard_ready || fail "The service did not restore its traffic guard"
 desk status | grep -q '"routed":true' || fail "The restored guard did not preserve the live tunnel"
 
+# Keep the fixture resolver and peer online while the real broker is stopped.
+kill "$broker"
+wait "$broker" || true
+unset 'pids[-2]'
+if desk countries >/dev/null 2>&1; then fail "Broker was still reachable"; fi
+
 # The public fixture address still answers on the direct uplink after the peer disappears.
 peer_key=$(wg pubkey < "$work/desktop.key")
 wg set wg-peer peer "$peer_key" remove
@@ -242,11 +252,14 @@ nft list counter inet desktop_fixture direct | grep -q 'packets 0' ||
 private_paths
 forwarding_policy
 
-# Bring back a working peer so expiry is the only reason the next probe can fail.
-stop_desktop
+# Drop the stale handshake so the service must recover without a fresh broker grant.
+in_desktop wg set protonpack0 peer "$(wg pubkey < "$work/peer.key")" remove
 wg set wg-peer peer "$peer_key" allowed-ips 10.2.0.2/32
+wait_for 40 tunneled || fail "The tunnel did not recover during the broker outage"
+stop_desktop
 start_desktop
-wait_for 20 tunneled || fail "The peer did not reconnect before expiry"
+wait_for 15 tunneled || fail "The service did not restore the signed peer without the broker"
+desk status | grep -q '"routed":true' || fail "The cached tunnel is not routed"
 stop_desktop
 nft reset counter inet desktop_fixture tunneled >/dev/null
 tunneled || fail "The tunnel stopped before the signed deadline"
@@ -260,8 +273,12 @@ if in_desktop ping -c1 -W2 198.19.34.99 >/dev/null 2>&1; then
   fail "Public traffic escaped after the certificate expired"
 fi
 private_paths
+start_desktop
+if tunneled; then fail "Restart reused an expired certificate"; fi
+stop_desktop
 
 printf '%s\n' "$(($(date +%s) + 120))" > "$work/expiry"
+start_broker
 start_desktop
 wait_for 65 tunneled || fail "Stored enabled state did not recover after restart"
 desk off >/dev/null || fail "Disable refused"
