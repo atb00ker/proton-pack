@@ -19,6 +19,7 @@ DNS=10.2.0.1  # Proton's resolver, inside the tunnel
 CONFIG_DIR=${PROTONPACK_UCI_CONFIG_DIR:-/etc/config}
 RUN_DIR=${PROTONPACK_RUN_DIR:-/var/run/proton-pack}
 STATE_DIR=${PROTONPACK_STATE_DIR:-/etc/proton-pack}
+UPTIME_FILE=${PROTONPACK_UPTIME_FILE:-/proc/uptime}
 
 setting() { uci -q get "proton-pack.main.$1"; }
 remember() { uci -q -P /var/state set "proton-pack.main.$1=$2"; }
@@ -32,6 +33,10 @@ say() {
 iface() {
 	name=$(setting interface)
 	echo "${name:-proton}"
+}
+
+router_public_key() {
+	uci -q get "network.$(iface).private_key" | wg pubkey
 }
 
 # GET <path> from the broker; the body goes to stdout. The token travels as the Basic password
@@ -139,8 +144,7 @@ verified_peer() (
 	answer=$1
 	nonce=$2
 	client=$3
-	country=$4
-	key=$5
+	key=$4
 	workspace=$(mktemp -d) || return 1
 	trap 'rm -rf -- "$workspace"' EXIT
 
@@ -153,12 +157,32 @@ verified_peer() (
 	usign -V -p "$workspace/broker.pub" -x "$workspace/peer.sig" -m "$workspace/peer" >/dev/null 2>&1 || return 1
 
 	signed=$(cat "$workspace/peer") || return 1
-	requested=$(field "$signed" '@.requestedCountry')
-	[ "$requested" != null ] || requested=""
 	[ "$(field "$signed" '@.nonce')" = "$nonce" ] &&
-		[ "$(field "$signed" '@.client')" = "$client" ] &&
-		[ "$requested" = "$country" ] || return 1
+		[ "$(field "$signed" '@.client')" = "$client" ] || return 1
 	printf '%s\n' "$signed"
+)
+
+validate_peer_grant() (
+	signed=$1 country=$2
+	client_key=$(router_public_key) || return 1
+	if [ -z "$client_key" ] || [ "$(field "$signed" '@.clientPublicKey')" != "$client_key" ]; then
+		say "The broker signed the peer for a different router WireGuard key; the current server stays."
+		return 1
+	fi
+	requested=$(field "$signed" '@.requestedCountry')
+	[ "$requested" != null ] || requested=
+	actual=$(field "$signed" '@.data.country')
+	if [ "$requested" != "$country" ] || { [ -n "$country" ] && [ "$actual" != "$country" ]; }; then
+		say "The broker signed the peer for a different country; the current server stays."
+		return 1
+	fi
+	expires=$(field "$signed" '@.certificateExpiresAt')
+	if ! awk -v expires="$expires" -v now="$(date +%s)" 'BEGIN {
+		exit !(expires ~ /^[0-9]+$/ && now ~ /^[0-9]+$/ && expires + 0 > now + 0)
+	}'; then
+		say "The broker signed the peer with a missing or expired certificate end date; the current server stays."
+		return 1
+	fi
 )
 
 normalize_country() (
@@ -184,7 +208,8 @@ peer_country_matches() (
 	[ "${selected:-any}" = "${1:-any}" ]
 )
 
-# connect <country or empty> <server to avoid or empty>. Caller holds peer_lock.
+# connect <country or empty> <server to avoid or empty> [save-country].
+# Caller holds peer_lock.
 connect() {
 	refresh_broker || return 1
 	client=$(setting client)
@@ -210,10 +235,11 @@ connect() {
 		explain $? "$country"
 		return
 	}
-	body=$(verified_peer "$body" "$nonce" "$client" "$country" "$broker_key") || {
+	body=$(verified_peer "$body" "$nonce" "$client" "$broker_key") || {
 		say "The broker's peer response could not be verified; the current server stays."
 		return 4
 	}
+	validate_peer_grant "$body" "$country" || return 4
 	server=$(field "$body" '@.data.serverName')
 	endpoint=$(field "$body" '@.data.endpoint')
 	key=$(field "$body" '@.data.serverPublicKey')
@@ -225,9 +251,13 @@ connect() {
 	interface=$(iface)
 	edit_config save_peer network || return 1
 	ifup "$interface" || return 1
+	if [ "${3:-}" = save-country ]; then
+		edit_config save_country proton-pack "$country" || return 1
+	fi
 
 	remember server "$server"
-	remember connected_at "$(date +%s)"
+	remember connected_uptime "$(uptime_now)"
+	remember handshake_seen ""
 	say "Connected to $server ($(field "$body" '@.data.country'))."
 }
 
@@ -244,12 +274,13 @@ connect_current() (
 	connect "$(setting country)" "$(peer_server)"
 )
 
+save_country() {
+	private_uci set "proton-pack.main.country=$1"
+}
+
 change_country() (
 	peer_lock || return 1
-	code=$(normalize_country "$1")
-	connect "$code" "" || return
-	uci set "proton-pack.main.country=$code" &&
-		uci commit proton-pack
+	connect "$1" "" save-country
 )
 
 source_network() {
@@ -772,11 +803,25 @@ refresh_routing() (
 	[ "$(setting enabled)" = 1 ] || return 0
 	# A concurrent apply refreshes again after network reload. Hotplug must
 	# not wait on it because network reload may still be delivering events.
-	routing_lock -n || return 0
+	if ! routing_lock -n; then
+		[ "${1:-}" = broker ] || touch "$RUN_DIR/routing-refresh-pending"
+		return
+	fi
+	mode=${1:-}
+	pending="$RUN_DIR/routing-refresh-pending"
+	if [ -f "$pending" ]; then
+		# Clear before taking the snapshot so an event during this refresh
+		# leaves its own mark for the next check.
+		rm -f "$pending" || return 1
+		mode=
+	fi
+	phase=finalize
 	if [ -f "$RUN_DIR/apply-pending" ]; then
-		refresh_policy pending "${1:-}"
-	else
-		refresh_policy finalize "${1:-}"
+		phase=pending
+	fi
+	if ! refresh_policy "$phase" "$mode"; then
+		[ "$mode" = broker ] || touch "$pending"
+		return 1
 	fi
 )
 
@@ -792,7 +837,8 @@ stop_routing() {
 		nft delete table inet proton_pack_router || return 1
 	fi
 	rm -f "$RUN_DIR/fw4-devices.nft" "$RUN_DIR/fw4-forward.nft" "$RUN_DIR/fw4-dns4.nft" \
-		"$RUN_DIR/fw4-dns6.nft" "$RUN_DIR/firewall-reload-needed" "$RUN_DIR/broker-policy"
+		"$RUN_DIR/fw4-dns6.nft" "$RUN_DIR/firewall-reload-needed" "$RUN_DIR/broker-policy" \
+		"$RUN_DIR/routing-refresh-pending"
 }
 
 # The firewall zone that holds network <name>.
@@ -813,6 +859,23 @@ put() {
 	private_uci set "$section=$2" || return 1
 	shift 2
 	for option in "$@"; do private_uci set "$section.$option" || return 1; done
+}
+
+initialize_config() (
+	if [ -z "$(private_uci get network.proton.private_key)" ]; then
+		key=$(wg genkey) && [ -n "$key" ] || return 1
+		put network.proton interface proto=wireguard nohostroute=1 "private_key=$key" "ip4table=$TABLE" &&
+			private_uci add_list network.proton.addresses=10.2.0.2/32 || return 1
+	fi
+	if [ "$(private_uci get firewall.proton)" != zone ]; then
+		put firewall.proton zone name=proton input=REJECT output=ACCEPT forward=REJECT masq=1 mtu_fix=1 &&
+			private_uci add_list firewall.proton.network=proton || return 1
+	fi
+)
+
+install_defaults() {
+	chmod 0600 "$CONFIG_DIR/proton-pack" "$CONFIG_DIR/network" &&
+		edit_config initialize_config 'network firewall'
 }
 
 put_fw4_include() (
@@ -920,12 +983,44 @@ handshake() {
 	wg show "$(iface)" latest-handshakes 2>/dev/null | awk '{ print $2; exit }'
 }
 
+uptime_now() (
+	read -r uptime _ < "$UPTIME_FILE" || return 1
+	printf '%s\n' "${uptime%.*}"
+)
+
+# WireGuard reports a wall-clock timestamp. Use it once to estimate the time
+# of a new handshake, then count its age with uptime. A changed timestamp
+# observed since the last sample cannot predate that sample.
+handshake_age() (
+	last=$1 now=$2 since=$3
+	read -r previous observed sampled <<-SAMPLE
+		$(recall handshake_seen)
+	SAMPLE
+	if [ "$last" = "$previous" ] && [ -n "$observed" ]; then
+		since=$observed
+	else
+		if [ -n "$sampled" ] && [ "$sampled" -gt "$since" ]; then
+			since=$sampled
+		fi
+		wall_age=$(($(date +%s) - last))
+		observed=$((now - wall_age))
+		[ "$observed" -ge "$since" ] || observed=$since
+		[ "$observed" -le "$now" ] || observed=$now
+		since=$observed
+	fi
+	remember handshake_seen "$last $since $now"
+	printf '%s\n' "$((now - since))"
+)
+
 # One round of `watch`: connect when nothing was chosen since boot, move on when handshakes
 # stopped, rotate when due. A broker that cannot be reached leaves the current server in place.
 check() (
 	[ "$(setting enabled)" = 1 ] || return 0
 	if [ -f "$RUN_DIR/apply-pending" ]; then
 		apply || return 1
+	fi
+	if [ -f "$RUN_DIR/routing-refresh-pending" ]; then
+		refresh_routing || return 1
 	fi
 	peer_lock || return 1
 	country=$(normalize_country "$(setting country)")
@@ -934,19 +1029,25 @@ check() (
 		connect "$country" ""
 		return
 	fi
-	now=$(date +%s)
-	if [ "$(recall server)" != "$server" ]; then
+	now=$(uptime_now) || return 1
+	since=$(recall connected_uptime)
+	if [ "$(recall server)" != "$server" ] || [ -z "$since" ]; then
 		# After a reboot the last server is still configured; keep it while it answers.
 		remember server "$server"
-		remember connected_at "$now"
+		remember connected_uptime "$now"
+		remember handshake_seen ""
+		since=$now
 	fi
-	since=$(recall connected_at)
 	last=$(handshake)
 	last=${last:-0}
 	rotate=$(rotation_hours)
+	age=0
+	if [ "$last" -gt 0 ]; then
+		age=$(handshake_age "$last" "$now" "$since")
+	fi
 	if [ "$last" -eq 0 ] && [ $((now - since)) -ge "$FIRST" ]; then
 		say "No handshake with $server; moving to another server."
-	elif [ "$last" -gt 0 ] && [ $((now - last)) -ge "$STALE" ]; then
+	elif [ "$last" -gt 0 ] && [ "$age" -ge "$STALE" ]; then
 		say "$server stopped answering; moving to another server."
 	elif [ "$rotate" -gt 0 ] && [ $((now - since)) -ge $((rotate * 3600)) ]; then
 		say "Rotating away from $server."
@@ -1077,13 +1178,18 @@ status() (
 	country_reason=
 	last=$(handshake)
 	last=${last:-0}
-	now=$(date +%s)
+	now=$(uptime_now) || return 1
+	age=0
+	if [ "$last" -gt 0 ]; then
+		since=$(recall connected_uptime)
+		age=$(handshake_age "$last" "$now" "${since:-0}")
+	fi
 	if [ -z "$server" ]; then
 		state=connecting
 	elif ! peer_country_matches "$country"; then
 		state=connecting
 		country_reason="The current server has no recorded selection for ${country:-any}; waiting for the next check."
-	elif [ "$last" -gt 0 ] && [ $((now - last)) -lt "$STALE" ]; then
+	elif [ "$last" -gt 0 ] && [ "$age" -lt "$STALE" ]; then
 		state=up
 	else
 		state=down
@@ -1097,7 +1203,7 @@ status() (
 	echo "server: ${server:-none}"
 	[ -z "$reason" ] || echo "reason: $reason"
 	[ -z "$country_reason" ] || echo "reason: $country_reason"
-	[ "$last" -gt 0 ] && echo "last handshake: $((now - last)) seconds ago"
+	[ "$last" -gt 0 ] && echo "last handshake: $age seconds ago"
 	wg show "$interface" transfer 2>/dev/null | awk '{ print "received: " $2 " bytes"; print "sent: " $3 " bytes"; exit }'
 	[ "$state" != 'not routed' ] || return 6
 	[ "$state" = up ]
@@ -1105,7 +1211,7 @@ status() (
 
 case "$1" in
 	key)
-		uci -q get "network.$(iface).private_key" | wg pubkey
+		router_public_key
 		;;
 	connect)
 		connect_current
@@ -1118,6 +1224,7 @@ case "$1" in
 		change_country "$2"
 		;;
 	apply) apply ;;
+	install-defaults) install_defaults ;;
 	boot-guard) boot_guard ;;
 	refresh-routing) refresh_routing ;;
 	check) check ;;
@@ -1125,7 +1232,7 @@ case "$1" in
 	watch)
 		while :; do
 			check
-			if [ -f "$RUN_DIR/apply-pending" ]; then
+			if [ -f "$RUN_DIR/apply-pending" ] || [ -f "$RUN_DIR/routing-refresh-pending" ]; then
 				sleep 5
 			else
 				sleep "$INTERVAL"

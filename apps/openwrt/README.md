@@ -66,12 +66,13 @@ proton-pack status
 
 `proton-pack country DE` switches countries (`any` for the best server); the country is stored only when the broker found a server there. `rotate_hours` moves to another server every N hours.
 
-The router verifies the broker signature and the request challenge before changing peers. A stolen client token can request peers, countries, and status for that registration. It cannot register or remove clients or sign a peer as the broker.
+Before changing peers, the router checks the broker signature, request challenge, client WireGuard key, requested country, and certificate expiry. A stolen client token can request peers, countries, and status for that registration. It cannot register or remove clients or sign a peer as the broker.
 
 ## Behavior
 
 - The watcher checks every minute using UCI settings, the stored peer, `wg show`, and broker route refreshes. A new peer also requires an HTTP request, signature verification, and WireGuard and UCI updates. Without a handshake for three minutes (30 seconds for a new server) it asks the broker for another server in the same country, avoiding the current one.
 - When the broker cannot be reached, the current server stays configured, so the tunnel keeps working while the container is down or restarting. After a reboot the configured server is kept while it answers.
+- Handshake grace periods and rotation use system uptime, so correcting the wall clock does not trigger a server change.
 - Exit codes identify a refused token (2), a country without servers (3), a broker that cannot hand out a server (4), and an unreachable broker (5). Logs are available through `logread -e proton-pack`.
 - `proton-pack status` reports `up` and exits 0 when a fresh handshake, the source forward guard, IPv4 routes through the tunnel, and the IPv6 block all agree. It reports `not routed` with a reason and exits 6 when the source protection cannot be verified.
 - The token is sent as the HTTP Basic password, because `uclient-fetch` cannot set headers, and is never printed or logged. It appears briefly in the process list while a request runs; on a router only root can run commands. The private key and the token live in `/etc/config/network` and `/etc/config/proton-pack`, both mode `0600`.

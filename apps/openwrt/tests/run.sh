@@ -10,6 +10,7 @@ export FAKE
 export PROTONPACK_UCI_CONFIG_DIR="$FAKE/config"
 export PROTONPACK_RUN_DIR="$FAKE/run"
 export PROTONPACK_STATE_DIR="$FAKE/persistent"
+export PROTONPACK_UPTIME_FILE="$FAKE/uptime"
 trap 'rm -rf -- "$FAKE"' EXIT
 failures=0
 
@@ -18,11 +19,17 @@ fail() {
 	failures=$((failures + 1))
 }
 
+set_time() {
+	printf '%s\n' "$1" >"$FAKE/now"
+	printf '%s.00 0.00\n' "$1" >"$PROTONPACK_UPTIME_FILE"
+}
+
 reset() {
 	rm -rf "${FAKE:?}"/*
 	mkdir -p "$FAKE/answers" "$PROTONPACK_UCI_CONFIG_DIR"
 	echo "router-token" >"$FAKE/token"
-	echo 1000 >"$FAKE/now"
+	set_time 1000
+	ln -s "$PROTONPACK_UCI_CONFIG_DIR/proton-pack" "$FAKE/uci"
 	cat >"$FAKE/uci" <<'CONFIG'
 proton-pack.main.enabled=1
 proton-pack.main.broker=http://192.0.2.10:3000
@@ -72,6 +79,7 @@ run() {
 }
 
 get() { PATH="$here/bin:$PATH" uci -q get "$1" || true; }
+get_state() { uci -q -P /var/state get "$1" || true; }
 
 requests() { cat "$FAKE/requests" 2>/dev/null || true; }
 
@@ -88,7 +96,7 @@ expect_eq "$(get network.protonpack_server.endpoint_host)" 198.51.100.3 "endpoin
 expect_eq "$(get network.protonpack_server.endpoint_port)" 51820 "endpoint port"
 expect_eq "$(get network.protonpack_server.public_key)" key-NL#3 "server key"
 expect_eq "$(get network.protonpack_server)" wireguard_proton "peer section"
-expect_eq "$(get proton-pack.main.server)" 'NL#3' "remembered server"
+expect_eq "$(get_state proton-pack.main.server)" 'NL#3' "remembered server"
 grep -q "ifup proton" "$FAKE/log" || fail "interface not brought up"
 
 reset
@@ -113,15 +121,32 @@ for problem in unsigned-peer wrong-nonce wrong-country wrong-client wrong-signat
 	rm "$FAKE/$problem"
 done
 
+# Signed grants must match the installed client key, country, and validity period.
+printf '%s\n' public-of-other >"$FAKE/grant-key"
+run connect
+expect_eq "$code" 4 "rejected grant for another key"
+case "$output" in *"different router WireGuard key"*) ;; *) fail "grant key reason: $output" ;; esac
+rm "$FAKE/grant-key"
+answer '/v1/peer?country=DE' 200 "$(peer 'GB#7' GB 198.51.100.7)"
+run country de
+expect_eq "$code" 4 "rejected peer in another country"
+case "$output" in *"different country"*) ;; *) fail "peer country reason: $output" ;; esac
+printf '%s\n' 1000 >"$FAKE/grant-expiry"
+run connect
+expect_eq "$code" 4 "rejected grant at its expiration"
+case "$output" in *"expired certificate end date"*) ;; *) fail "grant expiry reason: $output" ;; esac
+expect_eq "$(get network.protonpack_server.description)" 'NL#3' "previous peer after grant rejection"
+rm "$FAKE/grant-expiry"
+
 # A fresh handshake leaves the server alone.
-echo 1100 >"$FAKE/now"
+set_time 1100
 echo 1090 >"$FAKE/handshake"
 : >"$FAKE/requests"
 run check
 expect_eq "$(requests)" "" "requests while fresh"
 
 # Stale handshakes move away from the current server.
-echo 1400 >"$FAKE/now"
+set_time 1400
 answer '/v1/peer?avoid=NL%233' 200 "$(peer 'NL#4' NL 198.51.100.4)"
 run check
 expect_eq "$(requests)" '/v1/peer?avoid=NL%233' "stale request"
@@ -129,7 +154,7 @@ expect_eq "$(get network.protonpack_server.endpoint_host)" 198.51.100.4 "moved e
 
 # A broker that cannot be reached keeps the current server.
 touch "$FAKE/down"
-echo 2000 >"$FAKE/now"
+set_time 2000
 run check
 expect_eq "$code" 5 "unreachable exit"
 expect_eq "$(get network.protonpack_server.endpoint_host)" 198.51.100.4 "kept endpoint"
@@ -140,7 +165,7 @@ reset
 answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
 echo "proton-pack.main.rotate_hours=1" >>"$FAKE/uci"
 run check
-echo 4700 >"$FAKE/now"
+set_time 4700
 echo 4690 >"$FAKE/handshake"
 answer '/v1/peer?avoid=CH%231' 200 "$(peer 'CH#2' CH 198.51.100.2)"
 : >"$FAKE/requests"
@@ -152,7 +177,7 @@ for hours in 08 09 5h ''; do
 	reset
 	answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
 	run check
-	echo 4700 >"$FAKE/now"
+	set_time 4700
 	echo 4690 >"$FAKE/handshake"
 	: >"$FAKE/requests"
 	printf 'proton-pack.main.rotate_hours=%s\n' "$hours" >>"$FAKE/uci"
@@ -169,12 +194,12 @@ answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
 run check
 answer '/v1/peer?avoid=CH%231' 200 "$(peer 'CH#2' CH 198.51.100.2)"
 printf '%s\n' 'proton-pack.main.rotate_hours=010' >>"$FAKE/uci"
-echo 33400 >"$FAKE/now"
+set_time 33400
 echo 33390 >"$FAKE/handshake"
 : >"$FAKE/requests"
 run check
 expect_eq "$(requests)" "" "010 hours has not elapsed at nine hours"
-echo 37000 >"$FAKE/now"
+set_time 37000
 echo 36990 >"$FAKE/handshake"
 run check
 expect_eq "$code" 0 "010 hours exit after rotation"
@@ -184,20 +209,54 @@ expect_eq "$(requests)" '/v1/peer?avoid=CH%231' "010 hours rotates at ten hours"
 reset
 answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
 run check
-sed -i '/^proton-pack.main.server=/d; /^proton-pack.main.connected_at=/d' "$FAKE/uci"
+rm "$FAKE/state"
 echo 1010 >"$FAKE/handshake"
 : >"$FAKE/requests"
 run check
 expect_eq "$(requests)" "" "requests after reboot"
-expect_eq "$(get proton-pack.main.server)" 'CH#1' "server after reboot"
+expect_eq "$(get_state proton-pack.main.server)" 'CH#1' "server after reboot"
+
+# Wall-clock corrections neither end the first handshake grace period nor
+# rotate a peer with a recent handshake. Genuine elapsed uptime still counts.
+reset
+echo 'proton-pack.main.rotate_hours=1' >>"$FAKE/uci"
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run check
+expect_eq "$code" 0 "initial peer before clock correction"
+: >"$FAKE/requests"
+echo 5000 >"$FAKE/now"
+printf '1005.00 0.00\n' >"$PROTONPACK_UPTIME_FILE"
+run check
+expect_eq "$(requests)" "" "clock correction during first handshake grace"
+echo 5005 >"$FAKE/handshake"
+echo 5010 >"$FAKE/now"
+printf '1010.00 0.00\n' >"$PROTONPACK_UPTIME_FILE"
+run check
+expect_eq "$code" 0 "sample the recent handshake"
+echo 10000 >"$FAKE/now"
+printf '1020.00 0.00\n' >"$PROTONPACK_UPTIME_FILE"
+run check
+expect_eq "$(requests)" "" "clock correction after a fresh handshake"
+answer '/v1/peer?avoid=CH%231' 200 "$(peer 'CH#2' CH 198.51.100.2)"
+printf '1200.00 0.00\n' >"$PROTONPACK_UPTIME_FILE"
+run check
+expect_eq "$code" 0 "genuinely stale handshake rotates the peer"
+expect_eq "$(get network.protonpack_server.description)" 'CH#2' "new peer after elapsed uptime"
 
 # Switching country stores it only when a server there was handed out.
 reset
+mkdir -p "$FAKE/staged"
+echo 'proton-pack.main.description=operator_pending' >"$FAKE/staged/proton-pack"
 answer '/v1/peer?country=DE' 200 "$(peer 'DE#1' DE 198.51.100.5)"
 run country de
 expect_eq "$code" 0 "country exit"
 expect_eq "$(get proton-pack.main.country)" DE "stored country"
 expect_eq "$(get network.protonpack_server.protonpack_country)" DE "country stored with peer"
+expect_eq "$(cat "$FAKE/staged/proton-pack" 2>/dev/null || true)" \
+	'proton-pack.main.description=operator_pending' "unrelated Proton Pack delta still staged"
+if grep -q operator_pending "$PROTONPACK_UCI_CONFIG_DIR/proton-pack"; then
+	fail "unrelated Proton Pack delta was committed"
+fi
 answer '/v1/peer?country=XX' 422
 answer /v1/countries 200 '{"items":[{"code":"CH","servers":2},{"code":"DE","servers":1}],"total":2}'
 run country xx
@@ -216,7 +275,7 @@ echo 'proton-pack.main.country=CH' >>"$FAKE/uci"
 answer '/v1/peer?country=CH' 200 "$(peer 'CH#1' CH 198.51.100.1)"
 run check
 expect_eq "$code" 0 "initial CH peer"
-echo 1500 >"$FAKE/now"
+set_time 1500
 echo 1000 >"$FAKE/handshake"
 answer '/v1/peer?country=CH&avoid=CH%231' 200 "$(peer 'CH#2' CH 198.51.100.2)"
 answer '/v1/peer?country=DE' 200 "$(peer 'DE#1' DE 198.51.100.5)"
@@ -306,7 +365,7 @@ rm "$FAKE/ipv6-missing"
 touch "$FAKE/ipv4-unreachable"
 run status
 expect_eq "$code" 6 "fresh handshake with no effective IPv4 route"
-echo 1500 >"$FAKE/now"
+set_time 1500
 run status
 expect_eq "$code" 1 "stale handshake with the kill switch active"
 case "$output" in *"state: down"*) ;; *) fail "down status: $output" ;; esac
@@ -472,7 +531,7 @@ run connect
 expect_eq "$code" 0 "broker connection on protected LAN"
 expect_eq "$(grep -c 'rule add pref 5290' "$FAKE/log")" 3 "unchanged broker rules"
 echo 1005 >"$FAKE/handshake"
-echo 1010 >"$FAKE/now"
+set_time 1010
 
 # A network service restart can clear the live policy without deleting runtime files.
 touch "$FAKE/local-guest"
@@ -537,6 +596,40 @@ expect_eq "$(cat "$FAKE/staged/firewall" 2>/dev/null || true)" \
 if grep -q operator_pending "$PROTONPACK_UCI_CONFIG_DIR/network" "$PROTONPACK_UCI_CONFIG_DIR/firewall"; then
 	fail "operator delta appeared in committed configuration"
 fi
+
+# Resume an install that saved the WireGuard interface before adding its zone.
+reset
+sed -i 's/^network.proton.private_key=private$/network.proton.private_key=existing-router-key/' \
+	"$PROTONPACK_UCI_CONFIG_DIR/network"
+run install-defaults
+expect_eq "$code" 0 "installation resumes after saving the WireGuard key"
+expect_eq "$(get network.proton.private_key)" existing-router-key "existing key preserved"
+expect_eq "$(get firewall.proton)" zone "missing firewall zone installed"
+expect_eq "$(get firewall.proton.name)" proton "installed firewall zone name"
+sed -i '/^network.proton.private_key=/d' "$PROTONPACK_UCI_CONFIG_DIR/network"
+echo 'firewall.proton.description=keep-this' >>"$PROTONPACK_UCI_CONFIG_DIR/firewall"
+run install-defaults
+expect_eq "$code" 0 "installation repairs a missing WireGuard key"
+expect_eq "$(get network.proton.private_key)" private "missing key generated"
+expect_eq "$(get firewall.proton.description)" keep-this "existing firewall zone preserved"
+
+# A hotplug refresh arriving while policy is locked is handled on the next check.
+reset
+run apply
+expect_eq "$code" 0 "apply before interface event"
+exec {routing_fd}<"$PROTONPACK_RUN_DIR"
+flock -x "$routing_fd"
+sed -i 's/br-lan/br-changed/g' "$FAKE/interfaces.json"
+run refresh-routing
+expect_eq "$code" 0 "hotplug exits while routing is locked"
+[ -f "$PROTONPACK_RUN_DIR/routing-refresh-pending" ] || fail "busy interface event was lost"
+flock -u "$routing_fd"
+exec {routing_fd}<&-
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run check
+expect_eq "$code" 0 "regular check handles queued interface event"
+[ ! -f "$PROTONPACK_RUN_DIR/routing-refresh-pending" ] || fail "processed interface event is still pending"
+grep -q 'iifname "br-changed"' "$FAKE/guard" || fail "queued interface device is unprotected"
 
 if [ "$failures" -gt 0 ]; then
 	echo "$failures failure(s)" >&2

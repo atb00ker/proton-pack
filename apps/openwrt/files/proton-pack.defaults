@@ -3,31 +3,9 @@
 # zone. `proton-pack apply` sends the chosen network into it. Kept as is on upgrades. The private
 # key never leaves the router.
 
-chmod 0600 /etc/config/proton-pack /etc/config/network
-
 # Move the enabled link on upgrade; leave disabled installations alone.
 if [ -L /etc/rc.d/S99proton-pack ]; then
 	/etc/init.d/proton-pack enable && rm -f /etc/rc.d/S99proton-pack
 fi
 
-[ -n "$(uci -q get network.proton)" ] && exit 0
-
-uci set network.proton=interface
-uci set network.proton.proto=wireguard
-uci set network.proton.nohostroute=1
-uci set network.proton.private_key="$(wg genkey)"
-uci add_list network.proton.addresses=10.2.0.2/32
-uci set network.proton.ip4table=1000
-uci commit network
-
-uci set firewall.proton=zone
-uci set firewall.proton.name=proton
-uci set firewall.proton.input=REJECT
-uci set firewall.proton.output=ACCEPT
-uci set firewall.proton.forward=REJECT
-uci set firewall.proton.masq=1
-uci set firewall.proton.mtu_fix=1
-uci add_list firewall.proton.network=proton
-uci commit firewall
-
-exit 0
+exec /usr/sbin/proton-pack install-defaults
