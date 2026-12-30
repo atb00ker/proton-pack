@@ -1,7 +1,6 @@
 //! Permissioned local control for the Linux client.
 
 use std::io;
-use std::net::SocketAddrV4;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,6 +33,17 @@ struct Desired {
     peer: Option<CachedPeer>,
 }
 
+impl Desired {
+    fn load(stored: &Path) -> Result<Self, BoxError> {
+        match std::fs::read(stored) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| "The desktop state file is damaged. Use off to reset it.".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(format!("Cannot read the desktop state ({error}).").into()),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
@@ -44,11 +54,15 @@ pub enum Request {
     Status,
 }
 
+struct Enrollment {
+    broker: Broker,
+    key: Key,
+}
+
 struct Desktop {
     desired: Desired,
     stored: PathBuf,
-    key: Key,
-    broker: Broker,
+    enrollment: Option<Enrollment>,
     network: Network,
     grant: Option<SignedPeerPayload>,
     failure: Option<String>,
@@ -56,43 +70,69 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(
-        broker: Broker,
-        key: Key,
-        address: SocketAddrV4,
-        stored: PathBuf,
-    ) -> Result<Self, BoxError> {
-        let desired: Desired = match std::fs::read(&stored) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Desired::default(),
-            Err(error) => return Err(error.into()),
+    fn new(settings: &Path, stored: PathBuf) -> Self {
+        let saved = Desired::load(&stored);
+        let mut failure = saved.as_ref().err().map(ToString::to_string);
+        let desired = saved.unwrap_or_else(|_| Desired {
+            enabled: true,
+            ..Desired::default()
+        });
+
+        let configured = || -> Result<_, BoxError> {
+            let (broker, key, address) = crate::config(settings)?;
+            let address = address.ok_or("The Linux service needs the broker's IPv4 address.")?;
+            Ok((Enrollment { broker, key }, address))
         };
-        let mut network = Network::new(address);
-        let grant = if desired.enabled {
-            let cached = desired
-                .peer
-                .as_ref()
-                .and_then(|peer| broker.restore(peer, desired.country.as_deref(), now()).ok());
-            match cached {
-                Some(grant) if network.connect(&key, &grant).is_ok() => Some(grant),
-                _ => {
-                    network.hold()?;
-                    None
+        let (enrollment, address) = if failure.is_some() {
+            (None, None)
+        } else {
+            match configured() {
+                Ok((enrollment, address)) => (Some(enrollment), Some(address)),
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    (None, None)
                 }
             }
-        } else {
-            network.off()?;
-            None
         };
-        Ok(Self {
+        let mut desktop = Self {
             desired,
             stored,
-            key,
-            broker,
-            network,
-            grant,
-            failure: None,
+            enrollment,
+            network: Network::new(address),
+            grant: None,
+            failure,
             last_attempt: 0,
+        };
+        if let Err(error) = desktop.restore() {
+            desktop.failure = Some(error.to_string());
+        }
+        desktop
+    }
+
+    fn restore(&mut self) -> Result<(), BoxError> {
+        if !self.desired.enabled {
+            return self.network.off();
+        }
+        if let Some(enrollment) = &self.enrollment
+            && let Some(peer) = &self.desired.peer
+            && let Ok(grant) =
+                enrollment
+                    .broker
+                    .restore(peer, self.desired.country.as_deref(), now())
+        {
+            self.network.connect(&enrollment.key, &grant)?;
+            self.grant = Some(grant);
+            return Ok(());
+        }
+        self.network.hold()
+    }
+
+    fn enrollment(&self) -> Result<&Enrollment, BoxError> {
+        self.enrollment.as_ref().ok_or_else(|| {
+            self.failure
+                .as_deref()
+                .unwrap_or("Restart the service after correcting the settings.")
+                .into()
         })
     }
 
@@ -117,12 +157,19 @@ impl Desktop {
             peer: Some(peer),
         })?;
         self.grant = None;
-        self.network.connect(&self.key, &grant)?;
+        let enrollment = self
+            .enrollment
+            .as_ref()
+            .ok_or("Desktop settings are unavailable.")?;
+        self.network.connect(&enrollment.key, &grant)?;
         self.grant = Some(grant);
         Ok(())
     }
 
     async fn attempt(&mut self, current: i64) {
+        let Some(enrollment) = &self.enrollment else {
+            return;
+        };
         self.last_attempt = current;
         let active = self.grant.as_ref().filter(|grant| {
             grant.certificate_expires_at > current
@@ -136,7 +183,7 @@ impl Desktop {
         }
         let stale = active.filter(|grant| !self.network.up(grant));
         let avoid = stale.map(|grant| grant.data.server_name.as_str());
-        let result = match self
+        let result = match enrollment
             .broker
             .peer(self.desired.country.as_deref(), avoid)
             .await
@@ -147,7 +194,7 @@ impl Desktop {
                 if let Some(grant) = stale
                     && now() < grant.certificate_expires_at
                     && !self.network.up(grant)
-                    && let Err(error) = self.network.connect(&self.key, grant)
+                    && let Err(error) = self.network.connect(&enrollment.key, grant)
                 {
                     self.failure = Some(error.to_string());
                     return;
@@ -205,9 +252,14 @@ impl Desktop {
     }
 
     async fn handle(&mut self, request: Request) -> Result<Value, BoxError> {
+        if !matches!(request, Request::Off | Request::Status) {
+            self.enrollment()?;
+        }
         match request {
             Request::Countries => {
-                return Ok(json!({ "version": 1, "countries": self.broker.countries().await? }));
+                return Ok(
+                    json!({ "version": 1, "countries": self.enrollment()?.broker.countries().await? }),
+                );
             }
             Request::Status => return Ok(self.status()),
             Request::On => {
@@ -232,7 +284,9 @@ impl Desktop {
                 })?;
                 self.network.off()?;
                 self.grant = None;
-                self.failure = None;
+                if self.enrollment.is_some() {
+                    self.failure = None;
+                }
             }
             Request::Country { country } => {
                 let country = crate::country(country.as_deref())?;
@@ -304,32 +358,18 @@ fn bind_socket(path: &Path) -> Result<UnixListener, BoxError> {
 }
 
 pub fn guard_at_start(stored: &Path) -> Result<(), BoxError> {
-    match std::fs::read(stored) {
-        Ok(bytes) => {
-            if serde_json::from_slice::<Desired>(&bytes).map_or(true, |desired| desired.enabled) {
-                Network::hold_before_config()?;
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            Network::hold_before_config()?;
-            return Err(error.into());
-        }
+    if Desired::load(stored).map_or(true, |desired| desired.enabled) {
+        Network::hold_before_config()?;
     }
     Ok(())
 }
 
-pub async fn serve(
-    broker: Broker,
-    key: Key,
-    address: SocketAddrV4,
-    socket: PathBuf,
-    stored: PathBuf,
-) -> Result<(), BoxError> {
+pub async fn serve(settings: &Path, socket: PathBuf, stored: PathBuf) -> Result<(), BoxError> {
     // Bind exclusively before touching persistent routing and state.
     let listener = bind_socket(&socket)?;
     let _socket_guard = SocketGuard(socket);
-    let mut desktop = Desktop::new(broker, key, address, stored)?;
+    guard_at_start(&stored)?;
+    let mut desktop = Desktop::new(settings, stored);
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

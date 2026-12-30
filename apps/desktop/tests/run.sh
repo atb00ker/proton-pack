@@ -289,4 +289,32 @@ direct_dns || fail "Disable failed to restore direct DNS"
 client_ping 198.19.34.99 || fail "Disable failed to restore forwarded routing"
 in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "Disable failed to restore direct routing"
 nft list counter inet desktop_fixture direct | grep -Eq 'packets [1-9][0-9]*' || fail "Traffic did not return to the direct path"
+stop_desktop
+check_recovery() {
+  local problem=$1
+  start_desktop
+  desk status | grep -q '"enabled":true' || fail "Disabled after $problem"
+  desk status | grep -q '"failure":"' || fail "No reason for $problem"
+  if desk on >/dev/null 2>&1; then fail "Accepted on with $problem"; fi
+  if in_desktop ping -c1 -W2 198.19.34.99 >/dev/null 2>&1; then
+    fail "Unprotected after $problem"
+  fi
+  desk off | grep -q '"enabled":false' || fail "Cannot disable after $problem"
+  grep -q '"enabled":false' "$work/state/state.json" || fail "Did not save off after $problem"
+  in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "Still blocked after $problem"
+  stop_desktop
+}
+printf '%s\n' '{"enabled":true}' > "$work/state/state.json"
+mv "$work/token" "$work/saved-token"
+check_recovery "missing token"
+mv "$work/saved-token" "$work/token"
+printf '%s\n' '{"enabled":true}' > "$work/state/state.json"
+mv "$work/desktop.json" "$work/saved-settings"
+printf '%s\n' '{"typo":1}' > "$work/desktop.json"
+check_recovery "invalid settings"
+mv "$work/saved-settings" "$work/desktop.json"
+printf '%s\n' '{' > "$work/state/state.json"
+check_recovery "damaged state"
+start_desktop
+desk status | grep -q '"failure":null' || fail "Could not read the repaired state"
 echo "Verified WireGuard, private paths, certificate expiry, recovery and resolver configuration"

@@ -43,9 +43,14 @@ fn private_file(path: &Path) -> Result<String, BoxError> {
 }
 
 fn config(path: &Path) -> Result<(Broker, Key, Option<SocketAddrV4>), BoxError> {
-    let settings: Settings = serde_json::from_slice(&std::fs::read(path)?)?;
-    let token = private_file(&settings.token_file)?;
-    let private = private_file(&settings.private_key_file)?;
+    let settings: Settings = serde_json::from_slice(
+        &std::fs::read(path).map_err(|error| format!("Cannot read desktop settings ({error})."))?,
+    )
+    .map_err(|_| "The desktop settings are invalid. Check the JSON fields and their types.")?;
+    let token = private_file(&settings.token_file)
+        .map_err(|error| format!("Cannot read the desktop token ({error})."))?;
+    let private = private_file(&settings.private_key_file)
+        .map_err(|error| format!("Cannot read the WireGuard private key ({error})."))?;
     let key =
         Key::try_from(private.as_str()).map_err(|_| "The WireGuard private key is invalid.")?;
     let url = Url::parse(&settings.broker_url)?;
@@ -97,10 +102,7 @@ async fn run() -> Result<(), BoxError> {
         }
         [operation] if operation == "guard-at-start" => service::guard_at_start(Path::new(service::STATE))?,
         [operation, path] if operation == "serve" => {
-            service::guard_at_start(Path::new(service::STATE))?;
-            let (broker, key, address) = config(Path::new(path))?;
-            let address = address.ok_or("The Linux service needs the broker's IPv4 address.")?;
-            service::serve(broker, key, address, service::SOCKET.into(), service::STATE.into()).await?;
+            service::serve(Path::new(path), service::SOCKET.into(), service::STATE.into()).await?;
         }
         [operation] if operation == "on" => local(&Request::On).await?,
         [operation] if operation == "off" => local(&Request::Off).await?,

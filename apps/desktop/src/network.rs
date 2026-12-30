@@ -34,12 +34,12 @@ const LOCAL: &[(u32, (Ipv4Addr, u8))] = &[
 ];
 
 pub struct Network {
-    broker: SocketAddrV4,
+    broker: Option<SocketAddrV4>,
     installed_guard: Option<String>,
 }
 
 impl Network {
-    pub fn new(broker: SocketAddrV4) -> Self {
+    pub fn new(broker: Option<SocketAddrV4>) -> Self {
         Self {
             broker,
             installed_guard: None,
@@ -48,7 +48,7 @@ impl Network {
 
     pub fn enable(&mut self) -> Result<(), BoxError> {
         check_route_table()?;
-        reconcile_rules(Some(*self.broker.ip()), false)?;
+        reconcile_rules(self.broker.map(|address| *address.ip()), false)?;
         reconcile_ipv6(true, false)?;
         if let Err(error) = self.hold() {
             self.off()?;
@@ -60,8 +60,11 @@ impl Network {
     pub fn hold(&mut self) -> Result<(), BoxError> {
         self.install_guard(None)?;
         reconcile_ipv6(true, true)?;
-        check_route_table()?;
-        reconcile_rules(Some(*self.broker.ip()), true)
+        if let Some(broker) = self.broker {
+            check_route_table()?;
+            reconcile_rules(Some(*broker.ip()), true)?;
+        }
+        Ok(())
     }
 
     pub fn hold_before_config() -> Result<(), BoxError> {
@@ -161,7 +164,7 @@ impl Network {
 
     fn install_guard(&mut self, grant: Option<&SignedPeerPayload>) -> Result<(), BoxError> {
         self.installed_guard = None;
-        Self::guard(Some(self.broker), grant)?;
+        Self::guard(self.broker, grant)?;
         self.installed_guard = Some(owned_table()?.ok_or("The traffic guard is missing.")?);
         Ok(())
     }
