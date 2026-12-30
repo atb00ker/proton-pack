@@ -21,17 +21,18 @@ ln -s "$PWD/apps/openwrt" <sdk>/package/proton-pack
 make -C <sdk> package/proton-pack/compile
 ```
 
-Without the SDK, install the dependencies on the router and copy the files by hand.
+Without the SDK, install the dependencies on the router and copy the files by hand. OpenSSH's `scp -O` uses the SCP protocol supported by OpenWrt. Use `apk add` with the same package names instead of `opkg install` on OpenWrt 25.12 and newer.
 
 ```bash
 # on the router (opkg on OpenWrt 24.10 and older, apk from 25.12)
-opkg update && opkg install kmod-wireguard wireguard-tools ip-full firewall4 resolveip
+opkg update && opkg install kmod-wireguard wireguard-tools ip-full firewall4 resolveip jsonfilter uclient-fetch usign
 # from a computer with this repository
-scp apps/openwrt/files/proton-pack root@router:/usr/sbin/proton-pack
-scp apps/openwrt/files/proton-pack.config root@router:/etc/config/proton-pack
-scp apps/openwrt/files/proton-pack.init root@router:/etc/init.d/proton-pack
-scp apps/openwrt/files/proton-pack.defaults root@router:/tmp/90-proton-pack
-scp apps/openwrt/files/proton-pack.iface root@router:/etc/hotplug.d/iface/99-proton-pack
+scp -O apps/openwrt/files/proton-pack root@router:/usr/sbin/proton-pack
+scp -O apps/openwrt/files/proton-pack.config root@router:/tmp/proton-pack.config
+ssh root@router 'umask 077; test -f /etc/config/proton-pack || cp /tmp/proton-pack.config /etc/config/proton-pack'
+scp -O apps/openwrt/files/proton-pack.init root@router:/etc/init.d/proton-pack
+scp -O apps/openwrt/files/proton-pack.defaults root@router:/tmp/90-proton-pack
+scp -O apps/openwrt/files/proton-pack.iface root@router:/etc/hotplug.d/iface/99-proton-pack
 ssh root@router 'chmod +x /usr/sbin/proton-pack /etc/init.d/proton-pack /etc/hotplug.d/iface/99-proton-pack && sh /tmp/90-proton-pack && /etc/init.d/network restart'
 ```
 
@@ -43,8 +44,8 @@ Print the router's WireGuard public key. On the broker host, register it and rea
 
 ```bash
 ssh root@router proton-pack key
-docker exec protonvpn /server clients add router '<key from the router>'
-docker exec protonvpn /server key
+sudo docker exec protonvpn /server clients add router '<key from the router>'
+sudo docker exec protonvpn /server key
 ```
 
 On the router, set the broker, its pinned signing key, the client name and token, and the network and country to use. Upgrade both the broker and router package before enabling signed peer responses.
@@ -108,6 +109,29 @@ uci set proton-pack.main.source='guest'
 uci commit proton-pack
 /etc/init.d/proton-pack restart
 ```
+
+## Update or Remove
+
+For an update, install the new package with the package manager or repeat the manual file copy.
+The manual copy keeps `/etc/config/proton-pack` if it already exists, including its token, pinned
+broker key and enabled setting. Restart `/etc/init.d/proton-pack` after updating and check
+`proton-pack status`. Back up `/etc/config/proton-pack` and `/etc/config/network` privately before
+an update. The latter contains the WireGuard private key.
+
+Before uninstalling, set the service to disabled and apply that setting while its program is
+still installed. This removes its routing policy and returns the source network to its WAN route.
+
+```sh
+uci set proton-pack.main.enabled='0'
+uci commit proton-pack
+proton-pack apply && /etc/init.d/proton-pack stop && /etc/init.d/proton-pack disable
+```
+
+After a successful apply, use `opkg remove proton-pack` or `apk del proton-pack` for a packaged
+installation. For a manual installation remove the files listed above. To also drop the default
+interface and zone, remove `network.proton`, `network.protonpack_server` and `firewall.proton` from
+UCI, commit `network` and `firewall`, and reload both services. Keep a private configuration backup
+if the router will use the same registration again.
 
 ## Footprint
 
