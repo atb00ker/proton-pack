@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use defguard_wireguard_rs::key::Key;
 use defguard_wireguard_rs::net::IpAddrMask;
@@ -11,7 +11,9 @@ use defguard_wireguard_rs::peer::Peer;
 use defguard_wireguard_rs::{InterfaceConfiguration, Kernel, WGApi, WireguardInterfaceApi};
 
 use proton_pack_contracts::SignedPeerPayload;
-use proton_pack_core::BoxError;
+use proton_pack_core::{
+    BoxError, HANDSHAKE_STALE_SECONDS, TUNNEL_DNS, TUNNEL_KEEPALIVE_SECONDS, TUNNEL_MTU,
+};
 use serde::Deserialize;
 
 use crate::broker;
@@ -102,7 +104,7 @@ impl Network {
         let mut peer = Peer::new(Key::try_from(grant.data.server_public_key.as_str())?);
         peer.endpoint = Some(endpoint.into());
         peer.allowed_ips = vec![IpAddrMask::new(Ipv4Addr::UNSPECIFIED.into(), 0)];
-        peer.persistent_keepalive_interval = Some(25);
+        peer.persistent_keepalive_interval = Some(TUNNEL_KEEPALIVE_SECONDS);
         let mark = u32::from_str_radix(MARK.trim_start_matches("0x"), 16)?;
         api.configure_interface(&InterfaceConfiguration {
             name: DEVICE.to_owned(),
@@ -110,7 +112,7 @@ impl Network {
             addresses: vec![grant.data.address.parse()?],
             port: 0,
             peers: vec![peer],
-            mtu: Some(1420),
+            mtu: Some(TUNNEL_MTU),
             fwmark: Some(mark),
         })?;
         run("ip", &["link", "set", "dev", DEVICE, "up"])?;
@@ -186,7 +188,7 @@ impl Network {
                 .get(&peer)
                 .and_then(|peer| peer.last_handshake)
                 .and_then(|time| SystemTime::now().duration_since(time).ok())
-                .is_some_and(|elapsed| elapsed < Duration::from_secs(180))
+                .is_some_and(|elapsed| elapsed.as_secs() < HANDSHAKE_STALE_SECONDS.unsigned_abs())
         })
     }
 
@@ -233,13 +235,14 @@ impl Network {
                 endpoint.port(),
             );
         }
-        rules += "oifname \"tailscale0\" ip daddr 100.100.100.100 udp dport 53 accept\n\
+        rules += &format!(
+            "oifname \"tailscale0\" ip daddr 100.100.100.100 udp dport 53 accept\n\
                   oifname \"tailscale0\" ip daddr 100.100.100.100 tcp dport 53 accept\n\
                   udp dport 53 drop\n\
                   tcp dport 53 drop\n\
-                  ip daddr 10.2.0.1 drop\n\
-                  meta skuid 0 meta nfproto ipv4 meta mark & 0x00ff0000 == 0x00080000 meta l4proto { tcp, udp } accept\n\
-";
+                  ip daddr {TUNNEL_DNS} drop\n\
+                  meta skuid 0 meta nfproto ipv4 meta mark & 0x00ff0000 == 0x00080000 meta l4proto {{ tcp, udp }} accept\n"
+        );
         let mut local = String::from(
             "oifname \"tailscale0\" ip daddr 100.64.0.0/10 accept\n\
              oifname \"tailscale0\" ip6 daddr fd7a:115c:a1e0::/48 accept\n",
@@ -514,7 +517,7 @@ fn reconcile_endpoint(endpoint: Option<Ipv4Addr>) -> Result<(), BoxError> {
 
 fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError> {
     let main = Some("254"); // RT_TABLE_MAIN in numeric iproute2 output.
-    let dns = Some((Ipv4Addr::new(10, 2, 0, 1).into(), 32));
+    let dns = Some((TUNNEL_DNS.parse().expect("fixed IPv4 resolver"), 32));
     let mut specifications = vec![
         RuleSpec {
             priority: 5290,

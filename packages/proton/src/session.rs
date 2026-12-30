@@ -1,7 +1,6 @@
 //! The stored Proton session: a file in the state volume, readable by the container user only.
 
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs::File;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -101,22 +100,7 @@ impl Session {
 }
 
 fn lock(path: &Path) -> Result<File, ProtonError> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(ProtonError::File)?;
-    }
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path.with_extension("lock"))
+    let file = proton_pack_state::open_lock_file(&path.with_extension("lock"))
         .map_err(ProtonError::File)?;
     file.lock().map_err(ProtonError::File)?;
     Ok(file)

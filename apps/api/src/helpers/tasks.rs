@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use proton_pack_core::{DomainError, VpnService};
 use proton_pack_proton::Session;
@@ -13,11 +13,7 @@ use crate::helpers::error_chain;
 use crate::helpers::tunnel::TunnelController;
 
 pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-        })
+    proton_pack_core::unix_time().unwrap_or(0)
 }
 
 /// Runs forever; the first round starts immediately.

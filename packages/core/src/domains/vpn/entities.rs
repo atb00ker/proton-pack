@@ -8,6 +8,10 @@ use crate::shared::errors::{DomainError, DomainResult};
 pub const WIREGUARD_PORT: u16 = 51820;
 /// Address every Proton WireGuard client uses inside the tunnel.
 pub const TUNNEL_ADDRESS: &str = "10.2.0.2/32";
+/// MTU on the Proton WireGuard device.
+pub const TUNNEL_MTU: u32 = 1420;
+/// Keeps NAT mappings and the handshake schedule alive while the tunnel is idle.
+pub const TUNNEL_KEEPALIVE_SECONDS: u16 = 25;
 /// Proton's DNS resolver inside the tunnel.
 pub const TUNNEL_DNS: &str = "10.2.0.1";
 
@@ -241,7 +245,7 @@ impl Client {
     }
 
     pub fn matches(&self, token: &str) -> bool {
-        constant_time_eq(self.token_hash.as_bytes(), hash_token(token).as_bytes())
+        crate::constant_time_eq(self.token_hash.as_bytes(), hash_token(token).as_bytes())
     }
 }
 
@@ -280,15 +284,6 @@ pub fn hash_token(token: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-            == 0
 }
 
 fn is_wireguard_key(key: &str) -> bool {

@@ -1,7 +1,7 @@
 //! A client of the broker's existing registration and signed peer protocol.
 
 use std::net::{IpAddr, SocketAddrV4};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -245,11 +245,7 @@ impl Broker {
 }
 
 pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or(i64::MAX)
+    proton_pack_core::unix_time().unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
