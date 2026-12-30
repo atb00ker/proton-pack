@@ -41,7 +41,7 @@ test:
 	cargo test --workspace
 
 lint-shell:
-	shellcheck -x scripts/*.sh scripts/delete-merged-branch apps/desktop/tests/run.sh
+	shellcheck -x scripts/*.sh scripts/delete-merged-branch apps/desktop/tests/run.sh apps/api/tests/tunnel-firewall.sh
 	shellcheck -s sh .husky/pre-commit .husky/pre-push
 
 test-openwrt:
