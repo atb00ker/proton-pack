@@ -9,6 +9,7 @@ use proton_pack_core::{DomainError, VpnService};
 use proton_pack_proton::Session;
 use tokio::time::Instant;
 
+use crate::helpers::error_chain;
 use crate::helpers::tunnel::TunnelController;
 
 pub fn now() -> i64 {
@@ -46,7 +47,7 @@ pub async fn maintain(
             if let Some(tunnel) = &tunnel
                 && let Err(error) = tunnel.renew_connected().await
             {
-                tracing::warn!(code = error.code(), "api.tunnel.certificate.renew.failed");
+                tracing::warn!(code = error.code(), reason = %error_chain(&error), "api.tunnel.certificate.renew.failed");
             }
             renew(&vpn).await;
         }
@@ -61,7 +62,7 @@ async fn refresh(vpn: &VpnService) -> bool {
             true
         }
         Err(error) => {
-            tracing::warn!(code = error.code(), reason = %error, "api.servers.refresh.failed");
+            tracing::warn!(code = error.code(), reason = %error_chain(&error), "api.servers.refresh.failed");
             false
         }
     }
@@ -71,14 +72,14 @@ async fn refresh(vpn: &VpnService) -> bool {
 async fn renew(vpn: &VpnService) {
     match vpn
         .renew(now(), |client, error| {
-            tracing::warn!(client, code = error.code(), "api.certificate.renew.failed");
+            tracing::warn!(client, code = error.code(), reason = %error_chain(error), "api.certificate.renew.failed");
         })
         .await
     {
         Ok(0) => {}
         Ok(renewed) => tracing::info!(renewed, "api.certificates.renewed"),
         Err(error) => {
-            tracing::warn!(code = error.code(), reason = %error, "api.certificates.renew.failed");
+            tracing::warn!(code = error.code(), reason = %error_chain(&error), "api.certificates.renew.failed");
         }
     }
 }
@@ -126,7 +127,7 @@ pub async fn watch(tunnel: Arc<TunnelController>, session_file: PathBuf) {
             Err(error) => {
                 next = retry_deadline(&mut delay, &error, Instant::now());
                 if failing.as_deref() != Some(error.code()) {
-                    tracing::warn!(code = error.code(), reason = %error, "api.tunnel.connect.failed");
+                    tracing::warn!(code = error.code(), reason = %error_chain(&error), "api.tunnel.connect.failed");
                     failing = Some(error.code().to_owned());
                 }
             }

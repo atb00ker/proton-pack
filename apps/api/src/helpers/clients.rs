@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::Router;
-use proton_pack_contracts::{DetailsResponse, RegisterClientRequest, RegisteredClient};
+use proton_pack_contracts::{
+    DetailsResponse, ErrorResponse, RegisterClientRequest, RegisteredClient,
+};
 use proton_pack_core::BoxError;
 use tokio::net::UnixListener;
 
@@ -74,15 +76,26 @@ async fn register(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
-    let response: DetailsResponse<RegisteredClient> = client
+    let response = client
         .post("http://localhost/v1/clients")
         .bearer_auth(token)
         .json(request)
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .map_err(|_| "Could not reach the Proton Pack broker. Is the server running?")?;
+    if !response.status().is_success() {
+        let failure = response.json::<ErrorResponse>().await;
+        return Err(failure
+            .map_or_else(
+                |_| "The Proton Pack broker rejected registration.".to_owned(),
+                |body| body.error,
+            )
+            .into());
+    }
+    let response: DetailsResponse<RegisteredClient> = response
         .json()
-        .await?;
+        .await
+        .map_err(|_| "The Proton Pack broker returned an unreadable registration response.")?;
     Ok(response.data)
 }
 
@@ -115,11 +128,25 @@ mod tests {
         let registered = register(&dir, ADMIN_TOKEN, &request)
             .await
             .expect("registered");
+        let duplicate = register(&dir, ADMIN_TOKEN, &request)
+            .await
+            .expect_err("duplicate");
+        assert_eq!(
+            duplicate.to_string(),
+            "A client with this name or public key is already registered."
+        );
         let status = call(broker, "GET", "/v1/status", Some(&registered.token), None).await;
         assert_eq!(status.status, StatusCode::OK);
         server.abort();
         let _ = server.await;
         assert!(!dir.join(SOCKET).exists());
+        let stopped = register(&dir, ADMIN_TOKEN, &request)
+            .await
+            .expect_err("stopped broker");
+        assert_eq!(
+            stopped.to_string(),
+            "Could not reach the Proton Pack broker. Is the server running?"
+        );
         fs::remove_dir(dir).expect("cleanup");
     }
 }

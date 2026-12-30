@@ -1,13 +1,14 @@
 //! The `protonvpn` container entry point: `server` runs the router API and the tunnel,
 //! `server login` and `server logout` manage sign-in, and `server health` is the health check.
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use proton_pack_api::helpers::bootstrap::ApiContext;
 use proton_pack_api::helpers::clients::ClientListener;
 use proton_pack_api::helpers::probe::HealthListener;
 use proton_pack_api::helpers::serve::{Limits, serve as serve_app};
-use proton_pack_api::helpers::{clients, login, probe, signing, tasks};
+use proton_pack_api::helpers::{clients, error_chain, login, probe, signing, tasks};
 use proton_pack_core::BoxError;
 use tokio::net::TcpListener;
 
@@ -26,8 +27,13 @@ async fn main() -> Result<ExitCode, BoxError> {
         [command, action, name, key] if command == "clients" && action == "add" => {
             let name = name.to_str().ok_or("The client name must be UTF-8.")?;
             let key = key.to_str().ok_or("The public key must be UTF-8.")?;
-            clients::add(name, key).await?;
-            Ok(ExitCode::SUCCESS)
+            match clients::add(name, key).await {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(error) => {
+                    writeln!(io::stderr().lock(), "{error}")?;
+                    Ok(ExitCode::FAILURE)
+                }
+            }
         }
         _ => Err("usage: server [login | logout | health | key | clients add <name> <key>]".into()),
     }
@@ -42,7 +48,7 @@ async fn run() -> ExitCode {
                 reason = "the logger is not installed yet, so stderr is the only output"
             )]
             {
-                eprintln!("api.server.start.failed {error}");
+                eprintln!("api.server.start.failed {}", error_chain(error.as_ref()));
             }
             return ExitCode::FAILURE;
         }
@@ -51,7 +57,7 @@ async fn run() -> ExitCode {
     match serve(context).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(error = %error, "api.server.failed");
+            tracing::error!(reason = %error_chain(error.as_ref()), "api.server.failed");
             ExitCode::FAILURE
         }
     }

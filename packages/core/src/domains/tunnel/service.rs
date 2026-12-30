@@ -9,7 +9,7 @@ use crate::domains::tunnel::entities::{
 use crate::domains::tunnel::ports::{TunnelDriver, TunnelKeyStore};
 use crate::domains::vpn::entities::Peer;
 use crate::domains::vpn::service::{VpnService, certificate_due, certificate_valid};
-use crate::shared::errors::DomainResult;
+use crate::shared::errors::{DomainError, DomainResult};
 
 struct Connection {
     peer: Peer,
@@ -180,6 +180,11 @@ impl TunnelService {
                     session: session.clone(),
                 });
                 inner.error = None;
+            }
+            Err(DomainError::Internal { .. }) => {
+                inner.error = Some(
+                    "The tunnel could not connect. Check the broker log for details.".to_owned(),
+                );
             }
             Err(error) => inner.error = Some(error.to_string()),
         }
@@ -548,7 +553,10 @@ mod tests {
         setup.tunnel.check(NOW).await.expect_err("refused");
         let status = setup.tunnel.status(NOW);
         assert_eq!(status.state, TunnelState::Down);
-        assert!(status.error.is_some());
+        assert_eq!(
+            status.error.as_deref(),
+            Some("The tunnel could not connect. Check the broker log for details.")
+        );
     }
 
     #[tokio::test]
