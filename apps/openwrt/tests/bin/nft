@@ -6,7 +6,16 @@ case "$*" in
 		sed -n 's/^add rule inet proton_pack_router forward /  /p' "$FAKE/guard"
 		;;
 	'list flowtable inet fw4 ft') [ -f "$FAKE/flowtable" ] ;;
-	'-f -') cat >"$FAKE/guard" ;;
+	'-f -')
+		if [ -f "$FAKE/nft-fails-once" ]; then
+			rm "$FAKE/nft-fails-once"
+			cat >/dev/null
+			exit 1
+		fi
+		rules=$(mktemp "$FAKE/guard.XXXXXXXX") || exit 1
+		trap 'rm -f -- "$rules"' EXIT
+		cat >"$rules" && mv "$rules" "$FAKE/guard"
+		;;
 	'delete table inet proton_pack_router') rm -f "$FAKE/guard" ;;
 	*) exit 1 ;;
 esac

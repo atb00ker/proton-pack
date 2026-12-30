@@ -242,13 +242,12 @@ jobs:
           docker volume rm proton-pack-ci
           python3 scripts/test-catalog-memory.py --image proton-pack-api:ci
 
-  # The OpenWrt script runs under a POSIX shell against fake router tools; no SDK needed.
   openwrt:
     name: OpenWrt
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.openwrt == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Require a successful scope check
         if: needs.scope.result != 'success'
@@ -261,3 +260,9 @@ jobs:
 
       - name: Check and test the router script
         run: make test-openwrt
+
+      - name: Verify the generated firewall in the Linux kernel
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping nftables
+          sudo unshare --net bash apps/openwrt/tests/policy.sh --kernel
