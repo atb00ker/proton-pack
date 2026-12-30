@@ -147,3 +147,9 @@ The package installs shell and configuration files. Its additional disk use depe
 - One tunnel per router, for one network; per-device routing is out of scope.
 - A port forwarded from the WAN to a device on the source network does not work, because its answers go into the tunnel.
 - `tests/run.sh` runs the script under a POSIX shell against fake `uci`, `wg`, `uclient-fetch` and `jsonfilter` (`make test-openwrt`). ZTNET's `scripts/test-openwrt.sh` runs the package in a booted OpenWrt 25.12 container beside `tailscaled`. It has not run on a router yet.
+
+## Development layout
+
+The router CLI stays in one installed script so manual and packaged upgrades replace its
+broker, routing and diagnostics code together. The init and hotplug entry points already
+call that script separately.

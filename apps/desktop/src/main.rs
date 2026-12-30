@@ -16,7 +16,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
 
-use crate::broker::Broker;
+use crate::broker::{Broker, BrokerConfig};
 use crate::service::Request;
 
 #[derive(Deserialize)]
@@ -67,14 +67,14 @@ fn config(path: &Path) -> Result<(Broker, Key, Option<SocketAddrV4>), BoxError> 
     };
     let address = address
         .map(|address| SocketAddrV4::new(address, url.port_or_known_default().unwrap_or(443)));
-    let broker = Broker::new(
+    let broker = Broker::new(BrokerConfig {
         url,
-        settings.broker_address,
-        &settings.broker_key,
-        settings.client,
+        address: settings.broker_address,
+        pin: settings.broker_key,
+        name: settings.client,
         token,
-        key.public_key().to_string(),
-    )?;
+        device_key: key.public_key().to_string(),
+    })?;
     Ok((broker, key, address))
 }
 
