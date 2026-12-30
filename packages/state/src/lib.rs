@@ -163,15 +163,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("proton-pack-state-{}", std::process::id()));
         let store = FileClientStore::new(dir.join("clients.json"));
         assert!(store.load().expect("empty").is_empty());
-        let client = Client {
-            name: "router".to_owned(),
-            public_key: "key".to_owned(),
-            token_hash: "hash".to_owned(),
-            certificate_expires_at: Some(42),
-            certificate_session: Some("session".into()),
-            certificate_error: None,
-        };
+        let token = "fixture-client-token";
+        let mut client = Client::new(
+            "router",
+            "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+            token,
+        )
+        .expect("registration");
+        client.certificate_expires_at = Some(42);
+        client.certificate_session = Some("session".to_owned());
         store.save(std::slice::from_ref(&client)).expect("saved");
+        let saved = fs::read_to_string(dir.join("clients.json")).expect("serialized file");
+        assert!(!saved.contains(token));
+        assert!(saved.contains(&proton_pack_core::hash_token(token)));
         assert_eq!(store.load().expect("loaded"), vec![client]);
         let mode = fs::metadata(dir.join("clients.json"))
             .expect("metadata")

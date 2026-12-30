@@ -324,6 +324,8 @@ mod tests {
     fn catalog() -> Catalog {
         let mut secure = server("CH#9", "CH", 0.1);
         secure.features = SECURE_CORE;
+        let mut tor = server("CH#10", "CH", 0.01);
+        tor.features = TOR;
         let mut offline = server("DE#9", "DE", 0.1);
         offline.online = false;
         let mut plus = server("NL#1", "NL", 0.1);
@@ -335,6 +337,7 @@ mod tests {
                 server("CH#2", "CH", 1.0),
                 server("DE#1", "DE", 3.0),
                 secure,
+                tor,
                 offline,
                 plus,
             ],
