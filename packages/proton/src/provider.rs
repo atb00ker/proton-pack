@@ -2,7 +2,8 @@
 //! session refreshed (and optionally signed in again) when Proton stops accepting it.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::api::{Credentials, ProtonApi};
 use crate::error::ProtonError;
@@ -31,17 +33,20 @@ pub struct Relogin {
     pub totp_secret: String,
 }
 
+#[derive(Clone)]
 pub struct ProtonProvider {
-    api: ProtonApi,
+    api: Arc<ProtonApi>,
     path: PathBuf,
-    session: tokio::sync::Mutex<SessionCache>,
-    state: Mutex<SessionState>,
-    relogin: Option<Relogin>,
+    session: Arc<tokio::sync::Mutex<SessionCache>>,
+    state: Arc<Mutex<SessionState>>,
+    relogin: Option<Arc<Relogin>>,
+    stopping: Arc<AtomicBool>,
 }
 
 struct SessionCache {
     stored: Option<Session>,
     active: Option<Session>,
+    displaced: Vec<Session>,
 }
 
 impl ProtonProvider {
@@ -58,14 +63,16 @@ impl ProtonProvider {
             SessionState::LoggedOut
         };
         Ok(Self {
-            api,
+            api: Arc::new(api),
             path,
-            session: tokio::sync::Mutex::new(SessionCache {
+            session: Arc::new(tokio::sync::Mutex::new(SessionCache {
                 stored: session.clone(),
                 active: session,
-            }),
-            state: Mutex::new(state),
-            relogin,
+                displaced: Vec::new(),
+            })),
+            state: Arc::new(Mutex::new(state)),
+            relogin: relogin.map(Arc::new),
+            stopping: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -78,6 +85,14 @@ impl ProtonProvider {
         // a refresh succeeded but the state file could not be updated.
         let stored = Session::load(&self.path)?;
         if stored != cache.stored {
+            if cache.active != cache.stored
+                && let Some(previous) = cache.active.take()
+                && stored
+                    .as_ref()
+                    .is_none_or(|current| current.uid != previous.uid)
+            {
+                cache.displaced.push(previous);
+            }
             cache.active = stored.clone();
             cache.stored = stored;
             self.set_state(if cache.active.is_some() {
@@ -96,8 +111,13 @@ impl ProtonProvider {
         path: &str,
         body: Option<&Value>,
     ) -> Result<T, ProtonError> {
-        let mut guard = self.session.lock().await;
+        let mut guard = self.session.clone().lock_owned().await;
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(ProtonError::Stopping);
+        }
         self.reload(&mut guard)?;
+        self.persist_pending(&mut guard).await?;
+        self.revoke_displaced(&mut guard).await;
         let Some(session) = guard.active.clone() else {
             return Err(ProtonError::Unauthorized);
         };
@@ -106,36 +126,98 @@ impl ProtonProvider {
             other => return other,
         }
 
-        let renewed = match self.renew(&session).await {
-            Ok(renewed) => renewed,
-            Err(error) => {
-                self.reload(&mut guard)?;
-                return match guard.active.as_ref().filter(|current| *current != &session) {
-                    Some(current) => self.send(current, method, path, body).await,
-                    None => Err(error),
-                };
-            }
-        };
-        // Proton accepts a refresh token once, so keep the new one even when saving fails.
-        guard.active = Some(renewed.clone());
-        self.set_state(SessionState::Active);
-        if renewed.save_if(&self.path, guard.stored.as_ref())? {
-            guard.stored = Some(renewed.clone());
-            tracing::info!("proton.session.renewed");
-            return self.send(&renewed, method, path, body).await;
-        }
-
-        self.reload(&mut guard)?;
-        if guard
-            .active
-            .as_ref()
-            .is_none_or(|current| current.uid != renewed.uid)
-            && let Err(error) = revoke(&self.api, &renewed).await
-        {
-            tracing::warn!(reason = %error, "proton.session.revoke.failed");
-        }
+        // The task keeps the session lock until the rotated tokens are retained, even if the
+        // caller disconnects or its request times out while Proton is handling the refresh.
+        let provider = self.clone();
+        let guard = tokio::spawn(async move { provider.renew_and_save(guard, session).await })
+            .await
+            .map_err(ProtonError::RefreshTask)??;
         let current = guard.active.as_ref().ok_or(ProtonError::Unauthorized)?;
         self.send(current, method, path, body).await
+    }
+
+    async fn renew_and_save(
+        &self,
+        mut guard: OwnedMutexGuard<SessionCache>,
+        session: Session,
+    ) -> Result<OwnedMutexGuard<SessionCache>, ProtonError> {
+        match self.renew(&session).await {
+            Ok(renewed) => {
+                guard.active = Some(renewed);
+                self.set_state(SessionState::Active);
+                self.persist_pending(&mut guard).await?;
+                self.revoke_displaced(&mut guard).await;
+            }
+            Err(error) => {
+                self.reload(&mut guard)?;
+                if guard
+                    .active
+                    .as_ref()
+                    .is_none_or(|current| *current == session)
+                {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(guard)
+    }
+
+    async fn persist_pending(&self, cache: &mut SessionCache) -> Result<(), ProtonError> {
+        let Some(renewed) = cache
+            .active
+            .clone()
+            .filter(|active| Some(active) != cache.stored.as_ref())
+        else {
+            return Ok(());
+        };
+        match renewed.save_if(&self.path, cache.stored.as_ref()) {
+            Ok(true) => {
+                cache.stored = Some(renewed);
+                tracing::info!("proton.session.renewed");
+            }
+            Ok(false) => self.reload(cache)?,
+            Err(error) => {
+                tracing::warn!(reason = %error, "proton.session.save.pending");
+                // The public certificate identity comes from disk. Never serve a different
+                // Proton identity until its session has been committed there.
+                if cache
+                    .stored
+                    .as_ref()
+                    .is_none_or(|stored| stored.uid != renewed.uid)
+                {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn revoke_displaced(&self, cache: &mut SessionCache) {
+        for index in (0..cache.displaced.len()).rev() {
+            match revoke(&self.api, &cache.displaced[index]).await {
+                Ok(()) => {
+                    cache.displaced.swap_remove(index);
+                }
+                Err(error) => {
+                    tracing::warn!(reason = %error, "proton.session.revoke.failed");
+                    if !error.is_temporary() {
+                        cache.displaced.swap_remove(index);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stops admitting calls and waits for an in-flight refresh and its final save attempt.
+    pub async fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let mut cache = self.session.lock().await;
+        if let Err(error) = self.reload(&mut cache) {
+            tracing::warn!(reason = %error, "proton.session.shutdown.reload.failed");
+        } else if let Err(error) = self.persist_pending(&mut cache).await {
+            tracing::warn!(reason = %error, "proton.session.shutdown.save.failed");
+        }
+        self.revoke_displaced(&mut cache).await;
     }
 
     /// New tokens from the refresh token, or from signing in again when that is configured. The
@@ -509,6 +591,151 @@ mod tests {
         assert_eq!(
             Session::load(&provider.path).expect("saved"),
             Some(replacement)
+        );
+        fixture_cleanup(&provider);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_a_refresh_after_its_caller_leaves() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let provider = provider(
+            "refresh-drain",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        let (refreshing, started) = tokio::sync::oneshot::channel();
+        let (respond_now, resume) = std::sync::mpsc::channel();
+        let upstream = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("expired request");
+            assert!(request(&socket).starts_with("get /vpn/v2 "));
+            respond(&socket, "401 Unauthorized", r#"{"Code":401}"#);
+            let (socket, _) = listener.accept().expect("refresh request");
+            assert!(request(&socket).starts_with("post /auth/refresh "));
+            refreshing.send(()).expect("notify caller");
+            resume.recv().expect("finish refresh");
+            respond(
+                &socket,
+                "200 OK",
+                r#"{"Code":1000,"AccessToken":"renewed","RefreshToken":"next"}"#,
+            );
+        });
+        let client = provider.clone();
+        let request =
+            tokio::spawn(async move { client.call::<Value>(Method::GET, "/vpn/v2", None).await });
+        started.await.expect("refresh reached upstream");
+        request.abort();
+        assert!(request.await.expect_err("cancelled").is_cancelled());
+
+        let mut shutdown = std::pin::pin!(provider.shutdown());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut shutdown)
+                .await
+                .is_err()
+        );
+        respond_now.send(()).expect("release refresh response");
+        shutdown.await;
+        let stored = Session::load(&provider.path)
+            .expect("load")
+            .expect("session");
+        assert_eq!(stored.refresh_token, "next");
+        upstream.join().expect("stand-in");
+        fixture_cleanup(&provider);
+    }
+
+    #[tokio::test]
+    async fn shutdown_revokes_an_unsaved_refresh_displaced_by_logout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let provider = provider(
+            "refresh-displaced",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        let temporary = provider.path.with_extension("tmp");
+        std::fs::create_dir(&temporary).expect("prevent atomic save");
+        let (revoking, revoke_started) = tokio::sync::oneshot::channel();
+        let (finish_first, first_cancelled) = std::sync::mpsc::channel();
+        let upstream = std::thread::spawn(move || {
+            for (method, status, body) in [
+                ("get /vpn/v2", "401 Unauthorized", r#"{"Code":401}"#),
+                (
+                    "post /auth/refresh",
+                    "200 OK",
+                    r#"{"Code":1000,"AccessToken":"renewed","RefreshToken":"next"}"#,
+                ),
+                ("get /vpn/v2", "200 OK", r#"{"Code":1000}"#),
+            ] {
+                let (socket, _) = listener.accept().expect("connection");
+                let headers = request(&socket);
+                assert!(headers.starts_with(method));
+                respond(&socket, status, body);
+            }
+            let (socket, _) = listener.accept().expect("first revoke");
+            assert!(request(&socket).starts_with("delete /auth "));
+            revoking.send(()).expect("notify caller");
+            first_cancelled.recv().expect("finish first revoke");
+            drop(socket);
+            let (socket, _) = listener.accept().expect("shutdown retries revoke");
+            let headers = request(&socket);
+            assert!(headers.starts_with("delete /auth "));
+            assert!(headers.contains("authorization: bearer renewed\r\n"));
+            respond(&socket, "200 OK", r#"{"Code":1000}"#);
+        });
+        provider
+            .call::<Value>(Method::GET, "/vpn/v2", None)
+            .await
+            .expect("uses in-memory credentials");
+        std::fs::remove_file(&provider.path).expect("external logout removes stale session");
+        assert_eq!(provider.session(), SessionState::LoggedOut);
+        let caller = provider.clone();
+        let request =
+            tokio::spawn(async move { caller.call::<Value>(Method::GET, "/vpn/v2", None).await });
+        revoke_started.await.expect("first revoke in flight");
+        request.abort();
+        assert!(request.await.expect_err("cancelled call").is_cancelled());
+        finish_first.send(()).expect("release first revoke");
+        provider.shutdown().await;
+        assert!(!provider.path.exists());
+        upstream.join().expect("stand-in");
+        std::fs::remove_dir(&temporary).expect("remove temporary directory");
+        std::fs::remove_file(provider.path.with_extension("lock")).expect("remove lock");
+    }
+
+    #[tokio::test]
+    async fn retrying_a_failed_save_does_not_consume_another_refresh_token() {
+        let provider = provider(
+            "refresh-save",
+            proton(vec![
+                ("401 Unauthorized", r#"{"Code":401}"#),
+                (
+                    "200 OK",
+                    r#"{"Code":1000,"AccessToken":"renewed","RefreshToken":"next"}"#,
+                ),
+                ("200 OK", r#"{"Code":1000}"#),
+                ("200 OK", r#"{"Code":1000}"#),
+            ]),
+        );
+        let temporary = provider.path.with_extension("tmp");
+        std::fs::create_dir(&temporary).expect("prevent atomic save");
+        provider
+            .call::<Value>(Method::GET, "/vpn/v2", None)
+            .await
+            .expect("uses in-memory credentials");
+        assert_eq!(
+            Session::load(&provider.path)
+                .expect("load")
+                .expect("previous session")
+                .refresh_token,
+            "refresh"
+        );
+        std::fs::remove_dir(&temporary).expect("allow atomic save again");
+        provider
+            .call::<Value>(Method::GET, "/vpn/v2", None)
+            .await
+            .expect("persisted during the next request");
+        assert_eq!(
+            Session::load(&provider.path)
+                .expect("load")
+                .expect("renewed session")
+                .refresh_token,
+            "next"
         );
         fixture_cleanup(&provider);
     }

@@ -20,6 +20,7 @@ pub struct ApiContext {
     pub config: AppConfig,
     pub app: Router,
     pub vpn: Arc<VpnService>,
+    pub provider: Arc<ProtonProvider>,
     pub tunnel: Option<Arc<TunnelController>>,
 }
 
@@ -68,13 +69,17 @@ impl ApiContext {
             }),
             None => None,
         };
-        let provider = ProtonProvider::new(proton_api(&config)?, config.session_file(), relogin)?;
+        let provider = Arc::new(ProtonProvider::new(
+            proton_api(&config)?,
+            config.session_file(),
+            relogin,
+        )?);
         let store = FileClientStore::new(config.clients_file());
         let peer_signer = config
             .server
             .then(|| PeerSigner::load_or_create(&config.state_dir, &store).map(Arc::new))
             .transpose()?;
-        let vpn = Arc::new(VpnService::new(Arc::new(provider), Arc::new(store))?);
+        let vpn = Arc::new(VpnService::new(provider.clone(), Arc::new(store))?);
 
         let tunnel = match (driver, &config.tunnel) {
             (Some(driver), Some(settings)) => {
@@ -100,6 +105,7 @@ impl ApiContext {
             config,
             app,
             vpn,
+            provider,
             tunnel,
         })
     }
