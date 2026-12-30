@@ -161,7 +161,30 @@ verified_peer() (
 	printf '%s\n' "$signed"
 )
 
-# connect <country or empty> <server to avoid or empty>
+normalize_country() (
+	country=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+	[ "$country" != ANY ] || country=
+	printf '%s\n' "$country"
+)
+
+# Serialize peer choice and installation across the watcher and CLI. Use a
+# separate lock so interface events can still refresh routing during a fetch.
+peer_lock() {
+	mkdir -p "$RUN_DIR" || return 1
+	exec 7>"$RUN_DIR/peer-lock" || return 1
+	flock -x 7
+}
+
+peer_server() { uci -q get "network.$PEER.description"; }
+
+peer_country_matches() (
+	selected=$(uci -q get "network.$PEER.protonpack_country")
+	# Legacy peers have no selection recorded. Keep a working one when there
+	# is no country preference, and verify any specific choice by reconnecting.
+	[ "${selected:-any}" = "${1:-any}" ]
+)
+
+# connect <country or empty> <server to avoid or empty>. Caller holds peer_lock.
 connect() {
 	refresh_broker || return 1
 	client=$(setting client)
@@ -170,9 +193,8 @@ connect() {
 		say "Set proton-pack.main.client and proton-pack.main.broker_key using the trusted broker's setup commands."
 		return 1
 	fi
-	country=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+	country=$(normalize_country "$1")
 	case "$country" in
-		ANY) country="" ;;
 		'' | [A-Z][A-Z]) ;;
 		*) say "Enter a two-letter Proton country code or any."; return 3 ;;
 	esac
@@ -212,10 +234,23 @@ connect() {
 save_peer() {
 	private_uci delete "network.$PEER" || true
 	put "network.$PEER" "wireguard_$interface" "description=$server" "public_key=$key" \
-		"endpoint_host=${endpoint%:*}" "endpoint_port=${endpoint##*:}" \
+		"endpoint_host=${endpoint%:*}" "endpoint_port=${endpoint##*:}" "protonpack_country=${country:-any}" \
 		persistent_keepalive=25 route_allowed_ips=1 &&
 		private_uci add_list "network.$PEER.allowed_ips=0.0.0.0/0"
 }
+
+connect_current() (
+	peer_lock || return 1
+	connect "$(setting country)" "$(peer_server)"
+)
+
+change_country() (
+	peer_lock || return 1
+	code=$(normalize_country "$1")
+	connect "$code" "" || return
+	uci set "proton-pack.main.country=$code" &&
+		uci commit proton-pack
+)
 
 source_network() {
 	name=$(setting source)
@@ -817,21 +852,21 @@ handshake() {
 
 # One round of `watch`: connect when nothing was chosen since boot, move on when handshakes
 # stopped, rotate when due. A broker that cannot be reached leaves the current server in place.
-check() {
+check() (
 	[ "$(setting enabled)" = 1 ] || return 0
 	if [ -f "$RUN_DIR/apply-pending" ]; then
 		apply || return 1
 	fi
-	country=$(setting country)
-	server=$(recall server)
+	peer_lock || return 1
+	country=$(normalize_country "$(setting country)")
+	server=$(peer_server)
+	if [ -z "$server" ] || ! peer_country_matches "$country"; then
+		connect "$country" ""
+		return
+	fi
 	now=$(date +%s)
-	if [ -z "$server" ]; then
+	if [ "$(recall server)" != "$server" ]; then
 		# After a reboot the last server is still configured; keep it while it answers.
-		server=$(uci -q get "network.$PEER.description")
-		if [ -z "$server" ]; then
-			connect "$country" ""
-			return
-		fi
 		remember server "$server"
 		remember connected_at "$now"
 	fi
@@ -850,7 +885,7 @@ check() {
 		return
 	fi
 	connect "$country" "$server"
-}
+)
 
 # A forwarded IPv4 lookup needs a source host address, not the router address.
 probe_source_ipv4() (
@@ -964,14 +999,20 @@ routing_problem() (
 	done
 )
 
-status() {
+status() (
+	peer_lock || return 1
 	interface=$(iface)
-	server=$(recall server)
+	server=$(peer_server)
+	country=$(normalize_country "$(setting country)")
+	country_reason=
 	last=$(handshake)
 	last=${last:-0}
 	now=$(date +%s)
 	if [ -z "$server" ]; then
 		state=connecting
+	elif ! peer_country_matches "$country"; then
+		state=connecting
+		country_reason="The current server has no recorded selection for ${country:-any}; waiting for the next check."
 	elif [ "$last" -gt 0 ] && [ $((now - last)) -lt "$STALE" ]; then
 		state=up
 	else
@@ -980,35 +1021,31 @@ status() {
 	source=$(source_network)
 	reason=$(routing_problem "$source" "$interface" "$state")
 	[ -z "$reason" ] || state='not routed'
-	country=$(setting country)
 	echo "state: $state"
 	echo "network: $source"
 	echo "country: ${country:-any}"
 	echo "server: ${server:-none}"
 	[ -z "$reason" ] || echo "reason: $reason"
+	[ -z "$country_reason" ] || echo "reason: $country_reason"
 	[ "$last" -gt 0 ] && echo "last handshake: $((now - last)) seconds ago"
 	wg show "$interface" transfer 2>/dev/null | awk '{ print "received: " $2 " bytes"; print "sent: " $3 " bytes"; exit }'
 	[ "$state" != 'not routed' ] || return 6
 	[ "$state" = up ]
-}
+)
 
 case "$1" in
 	key)
 		uci -q get "network.$(iface).private_key" | wg pubkey
 		;;
 	connect)
-		connect "$(setting country)" "$(recall server)"
+		connect_current
 		;;
 	country)
 		[ -n "$2" ] || {
 			echo "usage: proton-pack country <code|any>" >&2
 			exit 1
 		}
-		code=$(echo "$2" | tr '[:lower:]' '[:upper:]')
-		[ "$code" = ANY ] && code=""
-		connect "$code" "" || exit
-		uci set "proton-pack.main.country=$code"
-		uci commit proton-pack
+		change_country "$2"
 		;;
 	apply) apply ;;
 	boot-guard) boot_guard ;;

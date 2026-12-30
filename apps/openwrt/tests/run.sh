@@ -197,6 +197,7 @@ answer '/v1/peer?country=DE' 200 "$(peer 'DE#1' DE 198.51.100.5)"
 run country de
 expect_eq "$code" 0 "country exit"
 expect_eq "$(get proton-pack.main.country)" DE "stored country"
+expect_eq "$(get network.protonpack_server.protonpack_country)" DE "country stored with peer"
 answer '/v1/peer?country=XX' 422
 answer /v1/countries 200 '{"items":[{"code":"CH","servers":2},{"code":"DE","servers":1}],"total":2}'
 run country xx
@@ -208,6 +209,54 @@ case "$output" in *"country XX"*) ;; *) fail "unknown country message: $output" 
 answer '/v1/peer?country=CH' 422
 run country ch
 expect_eq "$code" 4 "broker refusal exit"
+
+# A country change made during a slow check is applied after that check's peer.
+reset
+echo 'proton-pack.main.country=CH' >>"$FAKE/uci"
+answer '/v1/peer?country=CH' 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run check
+expect_eq "$code" 0 "initial CH peer"
+echo 1500 >"$FAKE/now"
+echo 1000 >"$FAKE/handshake"
+answer '/v1/peer?country=CH&avoid=CH%231' 200 "$(peer 'CH#2' CH 198.51.100.2)"
+answer '/v1/peer?country=DE' 200 "$(peer 'DE#1' DE 198.51.100.5)"
+printf '%s\n' '/v1/peer?country=CH&avoid=CH%231' >"$FAKE/held-path"
+mkfifo "$FAKE/hold-request"
+sh "$script" check >"$FAKE/check-output" 2>&1 &
+watcher=$!
+for (( attempt=0; attempt<100; attempt++ )); do
+	[ ! -e "$FAKE/request-waiting" ] || break
+	sleep 0.02
+done
+if [ -e "$FAKE/request-waiting" ]; then
+	sh "$script" country de >"$FAKE/country-output" 2>&1 &
+	operator=$!
+	sleep 0.1
+	expect_eq "$(get proton-pack.main.country)" CH "country while watcher holds the peer lock"
+	printf '%s\n' go >"$FAKE/hold-request"
+	wait "$operator" || fail "country change: $(cat "$FAKE/country-output")"
+else
+	fail "watcher did not start its pending request"
+fi
+wait "$watcher" || fail "watcher check: $(cat "$FAKE/check-output")"
+expect_eq "$(get network.protonpack_server.description)" 'DE#1' "peer after overlapping country change"
+expect_eq "$(get network.protonpack_server.protonpack_country)" DE "selection after overlapping country change"
+echo 1500 >"$FAKE/handshake"
+: >"$FAKE/requests"
+run check
+expect_eq "$(requests)" "" "chosen country remains on the next check"
+
+# Changing the setting directly is visible in status even with a fresh handshake.
+run apply
+echo 'proton-pack.main.country=CH' >>"$FAKE/uci"
+run status
+expect_eq "$code" 1 "country mismatch status"
+case "$output" in *"state: connecting"*"reason:"*"waiting for the next check"*) ;;
+	*) fail "country mismatch reason: $output" ;;
+esac
+run check
+expect_eq "$code" 0 "check reconciles country setting"
+expect_eq "$(get network.protonpack_server.description)" 'CH#1' "peer after country reconciliation"
 
 # A refused token is its own failure, and the token never shows up in output or logs.
 reset

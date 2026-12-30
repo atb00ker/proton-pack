@@ -16,6 +16,10 @@ case "$path" in
 	/v1/peer\?*\&nonce=*) nonce=${path##*&nonce=}; path=${path%&nonce=*} ;;
 esac
 echo "$path" >>"$FAKE/requests"
+if [ -p "$FAKE/hold-request" ] && [ "$path" = "$(cat "$FAKE/held-path")" ]; then
+	touch "$FAKE/request-waiting"
+	read -r _ <"$FAKE/hold-request"
+fi
 if [ -e "$FAKE/down" ]; then
 	error "Connection error: Connection refused"
 	exit 4
