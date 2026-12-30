@@ -76,6 +76,18 @@ impl Session {
         Ok(true)
     }
 
+    pub(crate) fn remove_if_unchanged(&self, path: &Path) -> Result<bool, ProtonError> {
+        let _lock = lock(path)?;
+        match Self::load(path)? {
+            None => Ok(true),
+            Some(current) if &current != self => Ok(false),
+            Some(_) => {
+                std::fs::remove_file(path).map_err(ProtonError::File)?;
+                Ok(true)
+            }
+        }
+    }
+
     fn write(&self, path: &Path) -> Result<(), ProtonError> {
         let bytes = serde_json::to_vec(self).map_err(ProtonError::Json)?;
         proton_pack_state::write_private(path, &bytes).map_err(ProtonError::File)

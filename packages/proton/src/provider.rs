@@ -417,6 +417,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logout_retries_revocation_with_fresh_credentials() {
+        let provider = provider(
+            "logout-refresh",
+            proton(vec![
+                ("401 Unauthorized", r#"{"Code":401}"#),
+                (
+                    "200 OK",
+                    r#"{"Code":1000,"AccessToken":"renewed","RefreshToken":"next"}"#,
+                ),
+                ("503 Service Unavailable", r#"{"Code":503}"#),
+                ("200 OK", r#"{"Code":1000}"#),
+            ]),
+        );
+        let session = Session::load(&provider.path)
+            .expect("load")
+            .expect("session");
+        assert!(
+            crate::end_session(&provider.api, &session, Some(&provider.path))
+                .await
+                .is_err()
+        );
+        let saved = Session::load(&provider.path)
+            .expect("load")
+            .expect("renewed session");
+        assert_eq!(saved.access_token, "renewed");
+        assert!(
+            crate::end_session(&provider.api, &saved, Some(&provider.path))
+                .await
+                .expect("logout")
+        );
+        assert!(!provider.path.exists());
+        std::fs::remove_file(provider.path.with_extension("lock")).expect("remove lock");
+    }
+
+    #[tokio::test]
+    async fn logout_uses_the_refresh_result_even_if_it_cannot_be_saved() {
+        let provider = provider(
+            "logout-save-failed",
+            proton(vec![
+                ("401 Unauthorized", r#"{"Code":401}"#),
+                (
+                    "200 OK",
+                    r#"{"Code":1000,"AccessToken":"renewed","RefreshToken":"next"}"#,
+                ),
+                ("200 OK", r#"{"Code":1000}"#),
+            ]),
+        );
+        let session = Session::load(&provider.path)
+            .expect("load")
+            .expect("session");
+        let temporary = provider.path.with_extension("tmp");
+        std::fs::create_dir(&temporary).expect("prevent atomic save");
+        assert!(
+            crate::end_session(&provider.api, &session, Some(&provider.path))
+                .await
+                .expect("signed out")
+        );
+        assert!(!provider.path.exists());
+        std::fs::remove_dir(&temporary).expect("remove temporary directory");
+        std::fs::remove_file(provider.path.with_extension("lock")).expect("remove lock");
+    }
+
+    #[tokio::test]
+    async fn a_definitively_expired_session_can_be_removed_or_replaced() {
+        let provider = provider(
+            "logout-expired",
+            proton(vec![
+                ("401 Unauthorized", r#"{"Code":401}"#),
+                ("422 Unprocessable Entity", r#"{"Code":10013}"#),
+                ("401 Unauthorized", r#"{"Code":401}"#),
+                ("422 Unprocessable Entity", r#"{"Code":10013}"#),
+            ]),
+        );
+        let session = Session::load(&provider.path)
+            .expect("load")
+            .expect("session");
+        assert!(
+            crate::end_session(&provider.api, &session, Some(&provider.path))
+                .await
+                .expect("expired logout")
+        );
+        assert!(!provider.path.exists());
+        let replacement = replacement();
+        replacement.save(&provider.path).expect("new sign-in");
+        assert!(
+            crate::end_session(&provider.api, &session, None)
+                .await
+                .expect("expired previous sign-in")
+        );
+        assert_eq!(
+            Session::load(&provider.path).expect("saved"),
+            Some(replacement)
+        );
+        fixture_cleanup(&provider);
+    }
+
+    #[tokio::test]
     async fn uses_an_interactive_sign_in_on_the_next_request() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let provider = provider(
