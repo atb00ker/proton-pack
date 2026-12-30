@@ -20,6 +20,8 @@ const DEVICE: &str = "protonpack0";
 const OWNER: &str = "proton-pack desktop";
 const TABLE: &str = "51821";
 const MARK: &str = "0x50500002";
+const ENDPOINT_RULE: u32 = 5289;
+const BROKER_RULE: u32 = 5291;
 const PROTOCOL: &str = "240";
 const NFT_TABLE: &str = "proton_pack_desktop";
 const LOCAL: &[(u32, (Ipv4Addr, u8))] = &[
@@ -88,13 +90,17 @@ impl Network {
         grant: &SignedPeerPayload,
     ) -> Result<(), BoxError> {
         self.hold()?;
+        // Strict rp_filter checks the peer's return path without WireGuard's socket mark.
+        // Keep this lookup scoped to the signed endpoint. The guard still requires the mark.
+        let endpoint = grant.data.endpoint.parse::<SocketAddrV4>()?;
+        reconcile_endpoint(Some(*endpoint.ip()))?;
         if !owned_link()? {
             run("ip", &["link", "add", DEVICE, "type", "wireguard"])?;
             run("ip", &["link", "set", "dev", DEVICE, "alias", OWNER])?;
         }
         let api = WGApi::<Kernel>::new(DEVICE.to_owned())?;
         let mut peer = Peer::new(Key::try_from(grant.data.server_public_key.as_str())?);
-        peer.endpoint = Some(grant.data.endpoint.parse()?);
+        peer.endpoint = Some(endpoint.into());
         peer.allowed_ips = vec![IpAddrMask::new(Ipv4Addr::UNSPECIFIED.into(), 0)];
         peer.persistent_keepalive_interval = Some(25);
         let mark = u32::from_str_radix(MARK.trim_start_matches("0x"), 16)?;
@@ -122,6 +128,7 @@ impl Network {
 
     pub fn off(&mut self) -> Result<(), BoxError> {
         let had_guard = owned_table()?.is_some();
+        reconcile_endpoint(None)?;
         reconcile_rules(None, true)?;
         reconcile_ipv6(false, true)?;
         if owned_link()? {
@@ -300,7 +307,7 @@ fn owned_table() -> Result<Option<String>, BoxError> {
 struct DirectRoute {
     #[serde(rename = "dst")]
     destination: String,
-    #[serde(rename = "dev")]
+    #[serde(rename = "dev", default)]
     device: String,
     gateway: Option<IpAddr>,
 }
@@ -311,11 +318,16 @@ fn direct_routes(family: &str) -> Result<Vec<DirectRoute>, BoxError> {
         args.extend(["scope", "link"]);
     }
     let routes = run("ip", &args)?;
-    let routes: Vec<DirectRoute> = serde_json::from_str(&routes)?;
+    parse_routes(family, &routes)
+}
+
+fn parse_routes(family: &str, routes: &str) -> Result<Vec<DirectRoute>, BoxError> {
+    let routes: Vec<DirectRoute> = serde_json::from_str(routes)?;
     Ok(routes
         .into_iter()
         .filter(|route| {
             if route.gateway.is_some()
+                || route.device.is_empty()
                 || route.device == DEVICE
                 || !route
                     .device
@@ -424,9 +436,10 @@ struct RuleSpec {
 
 impl RuleSpec {
     fn accepts(&self, rule: &Rule, host_prefix: u8) -> bool {
+        let dynamic = matches!(self.priority, ENDPOINT_RULE | BROKER_RULE);
         let destination_matches = match (self.destination, rule.dst.as_deref()) {
-            (None, None) => self.priority != 5291,
-            (_, Some(address)) if self.priority == 5291 => {
+            (None, None) => !dynamic,
+            (_, Some(address)) if dynamic => {
                 address.parse::<Ipv4Addr>().is_ok() && rule.dstlen.unwrap_or(32) == 32
             }
             (Some((expected, prefix)), Some(address)) => {
@@ -487,6 +500,18 @@ impl RuleSpec {
     }
 }
 
+fn reconcile_endpoint(endpoint: Option<Ipv4Addr>) -> Result<(), BoxError> {
+    let rule = RuleSpec {
+        priority: ENDPOINT_RULE,
+        destination: endpoint.map(|address| (address.into(), 32)),
+        table: Some("254"),
+        mark: None,
+        suppress_default: false,
+    };
+    reconcile("-4", &[rule], endpoint.is_some(), true)?;
+    Ok(())
+}
+
 fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError> {
     let main = Some("254"); // RT_TABLE_MAIN in numeric iproute2 output.
     let dns = Some((Ipv4Addr::new(10, 2, 0, 1).into(), 32));
@@ -499,7 +524,7 @@ fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError
             suppress_default: false,
         },
         RuleSpec {
-            priority: 5291,
+            priority: BROKER_RULE,
             destination: broker.map(|address| (address.into(), 32)),
             table: main,
             mark: None,
@@ -540,7 +565,7 @@ fn reconcile_rules(broker: Option<Ipv4Addr>, apply: bool) -> Result<(), BoxError
             suppress_default: false,
         });
     }
-    reconcile("-4", &specifications, broker, broker.is_some(), apply)?;
+    reconcile("-4", &specifications, broker.is_some(), apply)?;
     Ok(())
 }
 
@@ -566,7 +591,6 @@ fn reconcile_ipv6(enabled: bool, apply: bool) -> Result<bool, BoxError> {
                 suppress_default: false,
             },
         ],
-        None,
         enabled,
         apply,
     )
@@ -575,7 +599,6 @@ fn reconcile_ipv6(enabled: bool, apply: bool) -> Result<bool, BoxError> {
 fn reconcile(
     family: &str,
     specifications: &[RuleSpec],
-    broker: Option<Ipv4Addr>,
     enabled: bool,
     apply: bool,
 ) -> Result<bool, BoxError> {
@@ -611,10 +634,12 @@ fn reconcile(
         return Ok(present.iter().all(Option::is_some));
     }
     for (spec, rule) in specifications.iter().zip(present) {
-        let current_broker = rule
+        let current_address = rule
             .and_then(|rule| rule.dst.as_deref())
             .and_then(|dst| dst.parse().ok());
-        let replace = broker.is_some() && spec.priority == 5291 && current_broker != broker;
+        let replace = enabled
+            && matches!(spec.priority, ENDPOINT_RULE | BROKER_RULE)
+            && current_address != spec.destination.map(|(address, _)| address);
         if let Some(rule) = rule
             && (!enabled || replace)
         {
@@ -640,4 +665,24 @@ fn run(name: &str, args: &[&str]) -> Result<String, BoxError> {
         .into());
     }
     Ok(String::from_utf8(output.stdout)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_only_direct_routes_with_a_device() {
+        let routes = parse_routes(
+            "-6",
+            r#"[
+            {"dst":"fd21:1::/64","dev":"eth0"},
+            {"dst":"fd21:2::/64","nexthops":[{"dev":"eth0"},{"dev":"eth1"}]},
+            {"dst":"fd21:3::/64","dev":"eth0","gateway":"fd21:1::1"}
+        ]"#,
+        )
+        .expect("routes");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].destination, "fd21:1::/64");
+    }
 }
