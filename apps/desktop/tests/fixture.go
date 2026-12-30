@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"log"
 	"net"
@@ -9,17 +10,41 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
 
-// Answer the test resolver's IPv4 query only on Proton's tunneled DNS address.
-func serveDNS() {
-	socket, err := net.ListenPacket("udp4", "10.2.0.1:53")
+const question = "\x08internet\x07fixture\x04test\x00\x00\x01\x00\x01"
+
+func probeDNS(address string) {
+	socket, err := net.DialTimeout("udp4", address, time.Second)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer socket.Close()
+	if err := socket.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		log.Fatal(err)
+	}
+	query := append([]byte{12, 34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}, question...)
+	if _, err := socket.Write(query); err != nil {
+		log.Fatal(err)
+	}
+	reply := make([]byte, 512)
+	size, err := socket.Read(reply)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if size < 12 || !bytes.Equal(reply[:2], query[:2]) || !bytes.HasSuffix(reply[:size], []byte{198, 19, 34, 99}) {
+		log.Fatal("unexpected DNS response")
+	}
+}
+
+func serveDNS(address string) {
+	socket, err := net.ListenPacket("udp4", address)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer socket.Close()
 
-	const question = "\x08internet\x07fixture\x04test\x00\x00\x01\x00\x01"
 	buffer := make([]byte, 4096)
 	for {
 		size, source, err := socket.ReadFrom(buffer)
@@ -39,6 +64,10 @@ func serveDNS() {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "dns" {
+		probeDNS(os.Args[2])
+		return
+	}
 	public := os.Args[3]
 	brokerAddress := os.Args[4]
 	endpoint := os.Args[5]
@@ -65,7 +94,8 @@ func main() {
 			http.NotFound(w, r)
 		}
 	})
-	go serveDNS()
+	go serveDNS("10.2.0.1:53")
+	go serveDNS(brokerAddress + ":53")
 	go func() { log.Fatal(http.ListenAndServe("127.0.0.1:13685", mock)) }()
 	target, err := url.Parse("http://127.0.0.1:13686")
 	if err != nil {

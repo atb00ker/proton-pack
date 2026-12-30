@@ -71,7 +71,9 @@ ip -6 addr add fd21:1::1/64 dev host-desktop nodad
 ip -n desktop -6 addr add fd21:1::2/64 dev eth0 nodad
 ip -n desktop -6 route add default via fd21:1::1
 ip -n desktop -6 route add fd21:2::/64 nexthop via fd21:1::1 dev eth0 nexthop via fd21:1::3 dev eth0
-in_desktop ip -6 route get 2001:db8:34::1 >/dev/null || fail "No direct IPv6 route baseline"
+ip -6 addr add 2001:db8:34::1/128 dev lo nodad
+public_ipv6() { in_desktop ping -6 -c1 -W2 2001:db8:34::1 >/dev/null 2>&1; }
+public_ipv6 || fail "No direct IPv6 baseline"
 ip addr add 198.19.34.99/32 dev lo
 ip addr add 198.19.34.100/32 dev lo
 in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "No direct baseline"
@@ -138,7 +140,7 @@ openssl req -new -newkey rsa:2048 -nodes -subj '/CN=broker.fixture.test' \
 printf '%s\n' 'subjectAltName=DNS:broker.fixture.test' 'extendedKeyUsage=serverAuth' > "$work/tls.ext"
 openssl x509 -req -days 1 -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
   -extfile "$work/tls.ext" -in "$work/tls.csr" -out "$work/tls.crt" >/dev/null 2>&1
-printf '%s\n' "$(($(date +%s) + 60))" > "$work/expiry"
+printf '%s\n' "$(($(date +%s) + 100))" > "$work/expiry"
 "$fixture" "$work/tls.crt" "$work/tls.key" "$(wg pubkey < "$work/peer.key")" \
   192.168.77.1 198.19.34.100 "$work/expiry" >"$work/fixture.log" 2>&1 &
 pids+=("$!")
@@ -167,6 +169,12 @@ start_desktop() {
   ready() { desk status >/dev/null 2>&1; }
   wait_for 15 ready || fail "Desktop control socket unavailable"
 }
+stop_desktop() {
+  kill "$client"
+  wait "$client" || true
+  unset 'pids[-1]'
+}
+direct_dns() { in_desktop "$fixture" dns 192.168.77.1:53 >/dev/null 2>&1; }
 tunneled() {
   in_desktop ping -c1 -W2 198.19.34.99 >/dev/null 2>&1 &&
     wg show wg-peer latest-handshakes | awk '$2 > 0 {ok=1} END {exit !ok}'
@@ -183,6 +191,7 @@ forwarding_policy() {
   if client_ping 198.19.34.99; then fail "Forwarded public traffic used the uplink"; fi
 }
 in_desktop sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.eth0.rp_filter=1
+direct_dns || fail "No direct DNS baseline"
 start_desktop
 in_desktop ip -4 rule add pref 5290 lookup main
 if desk on >/dev/null 2>&1; then fail "A foreign routing rule should prevent activation"; fi
@@ -204,6 +213,9 @@ in_desktop resolvectl query --type=A internet.fixture.test | grep -q '198.19.34.
   fail "The host resolver could not reach Proton DNS"
 private_paths
 forwarding_policy
+
+if public_ipv6; then fail "Direct public IPv6 was reachable"; fi
+if direct_dns; then fail "The directly attached DNS server was reachable"; fi
 
 # The IPv6 policy and the nftables guard have separate lifecycles.
 in_desktop ip -6 rule show pref 5303 | grep -q 'iif lo unreachable' ||
@@ -230,10 +242,19 @@ nft list counter inet desktop_fixture direct | grep -q 'packets 0' ||
 private_paths
 forwarding_policy
 
+# Bring back a working peer so expiry is the only reason the next probe can fail.
+stop_desktop
+wg set wg-peer peer "$peer_key" allowed-ips 10.2.0.2/32
+start_desktop
+wait_for 20 tunneled || fail "The peer did not reconnect before expiry"
+stop_desktop
+nft reset counter inet desktop_fixture tunneled >/dev/null
+tunneled || fail "The tunnel stopped before the signed deadline"
+nft list counter inet desktop_fixture tunneled | grep -Eq 'packets [1-9][0-9]*' ||
+  fail "The pre-expiry probe did not enter through WireGuard"
+[[ $(date +%s) -lt $(cat "$work/expiry") ]] || fail "No time left to test the deadline"
+
 # Deadline enforcement must survive the service going away without cleanup.
-kill "$client"
-wait "$client" || true
-unset 'pids[-1]'
 while [[ $(date +%s) -le $(cat "$work/expiry") ]]; do sleep 1; done
 if in_desktop ping -c1 -W2 198.19.34.99 >/dev/null 2>&1; then
   fail "Public traffic escaped after the certificate expired"
@@ -241,13 +262,13 @@ fi
 private_paths
 
 printf '%s\n' "$(($(date +%s) + 120))" > "$work/expiry"
-wg set wg-peer peer "$peer_key" allowed-ips 10.2.0.2/32
 start_desktop
 wait_for 65 tunneled || fail "Stored enabled state did not recover after restart"
 desk off >/dev/null || fail "Disable refused"
 [[ $(in_desktop sysctl -n net.ipv4.conf.eth0.rp_filter) == 1 ]] || fail "Changed strict filtering"
 [[ -z $(in_desktop ip -4 rule show pref 5289) ]] || fail "Endpoint rule survived disable"
-in_desktop ip -6 route get 2001:db8:34::1 >/dev/null || fail "Disable failed to restore IPv6 routing"
+public_ipv6 || fail "Disable failed to restore IPv6 routing"
+direct_dns || fail "Disable failed to restore direct DNS"
 client_ping 198.19.34.99 || fail "Disable failed to restore forwarded routing"
 in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "Disable failed to restore direct routing"
 nft list counter inet desktop_fixture direct | grep -Eq 'packets [1-9][0-9]*' || fail "Traffic did not return to the direct path"
