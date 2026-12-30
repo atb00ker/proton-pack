@@ -50,7 +50,10 @@ also prevents the network manager from starting.
 
 Use `proton-pack-desktop on`, `off`, `status`, `countries` and `country CH`. Use
 `country any` for the broker's preferred server. The service remembers the enabled state and
-country. An enabled status reports the user's intent. The separate `routed` field reports a
+country. A country change requires a signed peer from the broker, even when Proton is off.
+A rejected selection returns a nonzero exit code and keeps the previous country.
+Use `journalctl -u proton-pack-desktop.service` to see state changes, the local user ID
+for control actions and the reason a broker request failed. An enabled status reports the user's intent. The separate `routed` field reports a
 recent WireGuard handshake, a valid certificate, the tunnel route and both traffic protections.
 While enabled, the service restores its nftables guard if it changes. An independent IPv6
 policy denies public destinations. If the host already forwards traffic for other devices,
