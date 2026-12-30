@@ -27,6 +27,7 @@ Dependencies point inward: adapters depend on the domain, never the reverse. See
 | `packages/proton` (`proton-pack-proton`) | Proton API client, implements `VpnProvider` | apps, contracts, middleware, logger, `axum`, `utoipa` |
 | `packages/state` (`proton-pack-state`) | Files in the state directory, implements `ClientStore` and `TunnelKeyStore` | apps, contracts, middleware, logger, proton, wireguard, `axum`, `utoipa` |
 | `packages/wireguard` (`proton-pack-wireguard`) | WireGuard interface and routes over netlink, implements `TunnelDriver` | apps, contracts, middleware, logger, proton, state, `axum`, `utoipa` |
+| `apps/desktop` (`proton-pack-desktop`) | Optional Linux client for signed broker configurations | `apps/api`, `apps/openwrt` |
 | `apps/api` (`proton-pack-api`) | Composition root, env parsing, OpenAPI routes, entrypoint | (may use every crate above) |
 
 Adapters that talk to the outside world (the Proton API, WireGuard, files in the state volume) get their own crate under `packages/` that implements a core port, and are wired in the composition root.
@@ -37,7 +38,7 @@ Before you add a dependency to core or a domain crate, read [domain-driven desig
 
 ## Logging Port
 
-Every crate logs through the `tracing` macros (the facade); only `proton-pack-logger` installs a subscriber. Core may use `tracing` but never `tracing-subscriber` or the logger crate.
+Infrastructure crates use `tracing` for operational logs. Only `proton-pack-logger` installs a subscriber. Core returns domain errors and has no logging dependency.
 
 ## Error Handling
 

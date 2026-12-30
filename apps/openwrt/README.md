@@ -10,7 +10,7 @@
 | `files/proton-pack.defaults` | `/etc/uci-defaults/90-proton-pack` | First install: interface `proton` with a new key and its own routing table, firewall zone `proton` |
 | `files/proton-pack.iface` | `/etc/hotplug.d/iface/99-proton-pack` | Refreshes routing when interfaces or their addresses change |
 
-Dependencies are `kmod-wireguard`, `wireguard-tools`, `ip-full`, `firewall4`, `resolveip`, `jsonfilter` and `uclient-fetch`. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`).
+Dependencies are `kmod-wireguard`, `wireguard-tools`, `ip-full`, `firewall4`, `resolveip`, `jsonfilter`, `uclient-fetch` and `usign`. An `https` broker URL also needs an SSL library for `uclient-fetch` (`libustream-mbedtls`).
 
 ## Install
 
@@ -69,7 +69,7 @@ The router verifies the broker signature and the request challenge before changi
 
 ## Behavior
 
-- The watcher checks every minute. Without a handshake for three minutes (30 seconds for a new server) it asks the broker for another server in the same country, avoiding the current one.
+- The watcher checks every minute using UCI settings, the stored peer, `wg show`, and broker route refreshes. A new peer also requires an HTTP request, signature verification, and WireGuard and UCI updates. Without a handshake for three minutes (30 seconds for a new server) it asks the broker for another server in the same country, avoiding the current one.
 - When the broker cannot be reached, the current server stays configured, so the tunnel keeps working while the container is down or restarting. After a reboot the configured server is kept while it answers.
 - Exit codes identify a refused token (2), a country without servers (3), a broker that cannot hand out a server (4), and an unreachable broker (5). Logs are available through `logread -e proton-pack`.
 - `proton-pack status` reports `up` and exits 0 when a fresh handshake, the source forward guard, IPv4 routes through the tunnel, and the IPv6 block all agree. It reports `not routed` with a reason and exits 6 when the source protection cannot be verified.

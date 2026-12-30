@@ -6,7 +6,7 @@ Start with the [development working agreement](.claude/DEVELOPMENT.md). Follow i
 
 What Proton Pack should be is in [docs/IDEA.md](docs/IDEA.md) and how it is built in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Proton Pack is one `protonvpn` container (Rust, axum) that holds the Proton session, serves WireGuard peers to OpenWrt routers and optionally runs its own tunnel, plus a minimal OpenWrt package. The design and its decisions are in the [GitHub issues](https://github.com/atb00ker/proton-pack/issues), starting with #8. There is no web app and no database.
+The Proton Pack broker is the `protonvpn` container (Rust, axum). It holds the Proton session and serves signed WireGuard configurations. OpenWrt and Linux desktop clients apply those configurations. The container can also run its own tunnel when explicitly enabled. The design and its decisions are in the [GitHub issues](https://github.com/atb00ker/proton-pack/issues), starting with #8. There is no web app and no database.
 
 ## Workspace
 

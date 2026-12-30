@@ -32,7 +32,7 @@ Both endpoints are public (no token required).
 
    #[utoipa::path(
        get,
-       path = "/api/v1/widgets/{widgetId}",
+       path = "/v1/widgets/{widgetId}",
        tag = "widgets",
        params(("widgetId" = String, Path, description = "Widget id")),
        responses(
