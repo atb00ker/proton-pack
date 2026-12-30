@@ -20,14 +20,13 @@ use defguard_wireguard_rs::key::Key;
 use defguard_wireguard_rs::net::IpAddrMask;
 use defguard_wireguard_rs::peer::Peer as WireguardPeer;
 use defguard_wireguard_rs::{InterfaceConfiguration, Kernel, WGApi, WireguardInterfaceApi};
-use proton_pack_core::{DomainError, DomainResult, Peer, Traffic, TunnelDriver};
+use proton_pack_core::{
+    DomainError, DomainResult, Peer, TUNNEL_KEEPALIVE_SECONDS, TUNNEL_MTU, Traffic, TunnelDriver,
+};
 
 pub use crate::routes::Network;
 use crate::routes::Via;
 
-/// Keeps NAT mappings and the handshake schedule alive while the tunnel is idle.
-const KEEPALIVE_SECONDS: u16 = 25;
-const MTU: u32 = 1420;
 const TUNNEL_MARK: u32 = 51820;
 const SRC_VALID_MARK: &str = "/proc/sys/net/ipv4/conf/all/src_valid_mark";
 
@@ -97,7 +96,7 @@ impl KernelTunnel {
             addresses: vec![address],
             port: 0,
             peers: vec![peer.clone()],
-            mtu: Some(MTU),
+            mtu: Some(TUNNEL_MTU),
             fwmark: Some(TUNNEL_MARK),
         })
         .map_err(|error| DomainError::internal("wireguard.interface.configure.failed", error))?;
@@ -234,7 +233,7 @@ fn wireguard_peer(peer: &Peer) -> DomainResult<WireguardPeer> {
         .map_err(|error| DomainError::internal("wireguard.peer.endpoint.invalid", error))?;
     let mut wireguard_peer = WireguardPeer::new(key);
     wireguard_peer.endpoint = Some(endpoint);
-    wireguard_peer.persistent_keepalive_interval = Some(KEEPALIVE_SECONDS);
+    wireguard_peer.persistent_keepalive_interval = Some(TUNNEL_KEEPALIVE_SECONDS);
     wireguard_peer.allowed_ips = vec![IpAddrMask::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)];
     Ok(wireguard_peer)
 }

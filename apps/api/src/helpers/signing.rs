@@ -1,8 +1,8 @@
 //! Persistent broker identity and usign-compatible peer signatures.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use base64::Engine;
@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
 use proton_pack_contracts::{SignedPeerPayload, SignedPeerResponse};
 use proton_pack_core::{BoxError, ClientStore, DomainError, DomainResult};
-use proton_pack_state::write_private;
+use proton_pack_state::{open_lock_file, write_private};
 
 use crate::config::{AppConfig, Env};
 
@@ -29,16 +29,7 @@ impl PeerSigner {
         state_dir: &Path,
         clients: &impl ClientStore,
     ) -> Result<Self, BoxError> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(state_dir)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(state_dir.join(".peer-signing.lock"))?;
+        let lock = open_lock_file(&state_dir.join(".peer-signing.lock"))?;
         lock.lock()?;
         let path = state_dir.join(FILE);
         match Self::read(&path) {

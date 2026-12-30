@@ -1,8 +1,8 @@
 //! Local health check with its own listener and capacity, independent of the public API.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -46,16 +46,7 @@ pub struct HealthListener {
 
 impl HealthListener {
     pub fn bind(state_dir: &Path) -> io::Result<Self> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(state_dir)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(state_dir.join(".health.lock"))?;
+        let lock = proton_pack_state::open_lock_file(&state_dir.join(".health.lock"))?;
         lock.try_lock().map_err(io::Error::other)?;
 
         let path = state_dir.join(SOCKET);

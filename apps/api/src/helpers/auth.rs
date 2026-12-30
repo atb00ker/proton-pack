@@ -8,7 +8,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use proton_pack_core::{Client, DomainError, hash_token};
+use proton_pack_core::{Client, DomainError, constant_time_eq, hash_token};
 use proton_pack_middleware::HttpError;
 
 use crate::config::AppState;
@@ -64,13 +64,11 @@ fn admin(state: &AppState, headers: &HeaderMap) -> Result<(), Unauthorized> {
     let token = bearer(headers).ok_or(Unauthorized)?;
     let given = hash_token(&token);
     let expected = state.admin_token_hash.as_bytes();
-    let same = given.len() == expected.len()
-        && given
-            .bytes()
-            .zip(expected)
-            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-            == 0;
-    if same { Ok(()) } else { Err(Unauthorized) }
+    if constant_time_eq(given.as_bytes(), expected) {
+        Ok(())
+    } else {
+        Err(Unauthorized)
+    }
 }
 
 pub async fn require_admin(

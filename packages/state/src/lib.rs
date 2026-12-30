@@ -1,6 +1,6 @@
 //! The state volume: files only the container user can read, written atomically.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -8,18 +8,36 @@ use std::path::{Path, PathBuf};
 use proton_pack_core::{Client, ClientStore, DomainError, DomainResult, TunnelKey, TunnelKeyStore};
 use serde::{Deserialize, Serialize};
 
-/// Writes `bytes` to `path` with mode `0600` (parent directory `0700`) through a temporary file
-/// and a rename, so readers never see a partial file.
-pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path
-        .parent()
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(parent)?;
-    let directory = fs::File::open(parent)?;
+        .create(path)
+}
+
+/// Opens a lock file in private state. The caller chooses whether to wait for the lock.
+pub fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    create_private_directory(parent_directory(path))?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Writes `bytes` to `path` with mode `0600` (parent directory `0700`) through a temporary file
+/// and a rename, so readers never see a partial file.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = parent_directory(path);
+    create_private_directory(parent)?;
+    let directory = File::open(parent)?;
     let temporary = path.with_extension("tmp");
     let mut file = OpenOptions::new()
         .write(true)
