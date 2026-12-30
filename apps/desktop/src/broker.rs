@@ -144,15 +144,25 @@ pub struct Broker {
     device_key: String,
 }
 
+pub struct BrokerConfig {
+    pub url: Url,
+    pub address: Option<IpAddr>,
+    pub pin: String,
+    pub name: String,
+    pub token: String,
+    pub device_key: String,
+}
+
 impl Broker {
-    pub fn new(
-        mut url: Url,
-        address: Option<IpAddr>,
-        pin: &str,
-        name: String,
-        token: String,
-        device_key: String,
-    ) -> Result<Self, Error> {
+    pub fn new(config: BrokerConfig) -> Result<Self, Error> {
+        let BrokerConfig {
+            mut url,
+            address,
+            pin,
+            name,
+            token,
+            device_key,
+        } = config;
         if url.scheme() != "https"
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -162,7 +172,7 @@ impl Broker {
         {
             return Err(Error::InvalidUrl);
         }
-        let pin = PinnedKey::parse(pin)?;
+        let pin = PinnedKey::parse(&pin)?;
         let mut builder = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -310,14 +320,14 @@ mod tests {
         let key = SigningKey::from_bytes(&[7; 32]);
         let header = *b"Edtest-key";
         let pin = STANDARD.encode([header.as_slice(), key.verifying_key().as_bytes()].concat());
-        let client = Broker::new(
-            Url::parse("https://broker.example/").expect("URL"),
-            None,
-            &pin,
-            "desktop".to_owned(),
-            "fixture".to_owned(),
-            "device-key".to_owned(),
-        )
+        let client = Broker::new(BrokerConfig {
+            url: Url::parse("https://broker.example/").expect("URL"),
+            address: None,
+            pin,
+            name: "desktop".to_owned(),
+            token: "fixture".to_owned(),
+            device_key: "device-key".to_owned(),
+        })
         .expect("client");
         let grant = SignedPeerPayload {
             nonce: "0123456789abcdef0123456789abcdef".to_owned(),
