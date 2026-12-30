@@ -60,7 +60,7 @@ See [`apps/api/src/routes/health.rs`](../apps/api/src/routes/health.rs) for the 
 
 ## Signed Peer Grants
 
-`GET /v1/peer` returns the existing peer envelope. Verify the signature over the exact
+`GET /v1/peer` returns `signedPayload` and `signature`. Verify the signature over the exact
 `signedPayload` bytes using the pinned broker key before trusting the peer. The signed
 document includes the request nonce, client name, requested country, registered WireGuard public
 key and certificate expiry in Unix seconds. A client enforcing an expiry must use the signed

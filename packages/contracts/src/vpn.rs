@@ -67,7 +67,6 @@ pub struct SignedPeerPayload {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedPeerResponse {
-    pub data: PeerResponse,
     /// Exact signed UTF-8 JSON of a `SignedPeerPayload`. Verify before decoding.
     pub signed_payload: String,
     /// Standard base64 of the usign signature with the Ed25519 algorithm and broker key ID.

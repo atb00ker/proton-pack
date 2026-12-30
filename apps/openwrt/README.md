@@ -48,7 +48,7 @@ sudo docker exec protonvpn /server clients add router '<key from the router>'
 sudo docker exec protonvpn /server key
 ```
 
-On the router, set the broker, its pinned signing key, the client name and token, and the network and country to use. Upgrade both the broker and router package before enabling signed peer responses.
+On the router, set the broker, its pinned signing key, the client name and token, and the network and country to use.
 
 ```bash
 uci set proton-pack.main.broker='http://192.168.1.2:3000'

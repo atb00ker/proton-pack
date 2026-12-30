@@ -289,15 +289,7 @@ esac
 # Only the chosen network's device is routed into the tunnel's table.
 reset
 echo "proton-pack.main.source=guest" >>"$FAKE/uci"
-cat >>"$PROTONPACK_UCI_CONFIG_DIR/firewall" <<'CONFIG'
-firewall.protonpack_forward=forwarding
-firewall.protonpack_forward.src=visitors
-firewall.protonpack_dns=redirect
-firewall.protonpack_dns.src=visitors
-firewall.protonpack_dns.dest_ip=10.2.0.1
-firewall.protonpack_dns6=rule
-firewall.protonpack_dns6.src=visitors
-CONFIG
+
 run apply
 expect_eq "$code" 0 "apply exit"
 expect_eq "$(get network.protonpack_tunnel.in)" guest "routed network"

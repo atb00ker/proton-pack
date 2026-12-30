@@ -278,7 +278,6 @@ mod tests {
         let digest = key.sign(signed_payload.as_bytes()).to_bytes();
         let signature = STANDARD.encode([b"Edtest-key".as_slice(), &digest].concat());
         SignedPeerResponse {
-            data: grant.data.clone(),
             signed_payload,
             signature,
         }
@@ -288,7 +287,6 @@ mod tests {
     async fn accepts_only_the_verified_inner_peer() {
         let (client, key, grant) = fixture();
         let mut response = signed(&key, &grant);
-        response.data.endpoint = "192.0.2.2:51820".to_owned();
         let verified = client
             .verify_peer(&response, &grant.nonce, Some("CH"), 399)
             .expect("signed");
