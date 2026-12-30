@@ -76,8 +76,8 @@ Transport rejections: unknown route `404 NOT_FOUND`, wrong method `405 METHOD_NO
 
 ## Paths
 
-- Collections: `GET /api/v1/widgets` (list), `POST /api/v1/widgets` (create)
-- Items: `GET`, `PATCH`, `DELETE /api/v1/widgets/{widgetId}`
+- Collections: `GET /v1/widgets` (list), `POST /v1/widgets` (create)
+- Items: `GET`, `PATCH`, `DELETE /v1/widgets/{widgetId}`
 - Path params use `{camelCaseId}` (axum 0.8 and OpenAPI share this syntax)
 
 ## Layer Wiring

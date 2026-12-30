@@ -32,7 +32,7 @@ tracing::info!("Server listening on {host}:{port}");
 tracing::warn!("HTTP client error");
 ```
 
-`println!`, `eprintln!`, and `dbg!` are denied workspace-wide by Clippy. The only exception is an `#[allow(clippy::print_stderr)]` block in a binary that reports a failure before the logger is installed.
+`println!`, `eprintln!`, and `dbg!` are denied workspace-wide by Clippy. The only exception is an `#[expect(clippy::print_stderr, reason = "the logging subscriber is not installed yet")]` block in a binary that reports a failure before the logger is installed.
 
 ## Infrastructure Errors
 

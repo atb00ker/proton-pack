@@ -30,7 +30,7 @@ Proton Pack is a small personal project that makes an ordinary ProtonVPN connect
 - ZTNET offers an optional Proton agent. Using ProtonVPN as a ZTNET exit is separate work from the router package.
 - Without a chosen country the fastest suitable server is used. A choice that cannot be met is reported as a failure.
 - The router API and the tunnel are each switched on or off. Both off is a startup error with a clear message.
-- Only the container and containers joined to its network use the VPN. The host's traffic and routing stay unchanged.
+- In container tunnel mode, only the container and workloads joined to its network use the VPN. The Linux desktop client changes host routing when enabled.
 - The router never holds Proton account credentials. It keeps its own WireGuard private key and a token.
 - The router tunnel serves one chosen network, and nothing of that network leaves through the WAN while the tunnel is down.
 - A router keeps its current tunnel while the container is down. Country changes, failover and certificate renewal wait.
@@ -39,7 +39,7 @@ Proton Pack is a small personal project that makes an ordinary ProtonVPN connect
 
 ## Platforms and Constraints
 
-- A Linux Docker container on an always-on x86-64 host, and OpenWrt routers.
+- A Linux Docker container on an always-on x86-64 host, OpenWrt routers and an optional Linux desktop client.
 - The router package keeps flash, RAM, CPU and dependencies as low as practical, with resource use measured and documented. No hardware budget is fixed.
 - Settings come from environment variables and mounted secret files.
 - The licence is MIT, with third-party obligations kept.

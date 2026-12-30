@@ -4,8 +4,10 @@ Each business domain gets its own module here, following the clean / DDD layout 
 
 ```text
 domains/<domain>/
-├── entities/                 # Rich domain types with invariants (no I/O)
-│   └── mod.rs
+├── entities.rs               # Domain types and invariants
+├── ports.rs                  # Traits implemented by adapters
+├── service.rs                # Use cases
+└── mod.rs
 ├── repositories/             # Repository traits (ports), no database code
 │   └── mod.rs
 ├── services/                 # Application services orchestrating the domain
