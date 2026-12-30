@@ -70,6 +70,7 @@ attach desktop 192.168.77
 ip -6 addr add fd21:1::1/64 dev host-desktop nodad
 ip -n desktop -6 addr add fd21:1::2/64 dev eth0 nodad
 ip -n desktop -6 route add default via fd21:1::1
+ip -n desktop -6 route add fd21:2::/64 nexthop via fd21:1::1 dev eth0 nexthop via fd21:1::3 dev eth0
 in_desktop ip -6 route get 2001:db8:34::1 >/dev/null || fail "No direct IPv6 route baseline"
 ip addr add 198.19.34.99/32 dev lo
 ip addr add 198.19.34.100/32 dev lo
@@ -181,6 +182,7 @@ forwarding_policy() {
   client_ping 192.168.77.1 || fail "Forwarded local traffic stopped"
   if client_ping 198.19.34.99; then fail "Forwarded public traffic used the uplink"; fi
 }
+in_desktop sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.eth0.rp_filter=1
 start_desktop
 in_desktop ip -4 rule add pref 5290 lookup main
 if desk on >/dev/null 2>&1; then fail "A foreign routing rule should prevent activation"; fi
@@ -243,6 +245,8 @@ wg set wg-peer peer "$peer_key" allowed-ips 10.2.0.2/32
 start_desktop
 wait_for 65 tunneled || fail "Stored enabled state did not recover after restart"
 desk off >/dev/null || fail "Disable refused"
+[[ $(in_desktop sysctl -n net.ipv4.conf.eth0.rp_filter) == 1 ]] || fail "Changed strict filtering"
+[[ -z $(in_desktop ip -4 rule show pref 5289) ]] || fail "Endpoint rule survived disable"
 in_desktop ip -6 route get 2001:db8:34::1 >/dev/null || fail "Disable failed to restore IPv6 routing"
 client_ping 198.19.34.99 || fail "Disable failed to restore forwarded routing"
 in_desktop ping -c1 -W2 198.19.34.99 >/dev/null || fail "Disable failed to restore direct routing"
