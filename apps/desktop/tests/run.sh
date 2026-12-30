@@ -331,6 +331,12 @@ check_recovery "invalid settings"
 mv "$work/saved-settings" "$work/desktop.json"
 printf '%s\n' '{' > "$work/state/state.json"
 check_recovery "damaged state"
+printf '%s\n' '{"enabled":true}' > "$work/state/state.json"
+in_desktop ip -6 rule add pref 5303 lookup main
+if desk guard-at-start >/dev/null 2>&1; then fail "Boot guard ignored an IPv6 conflict"; fi
+check_recovery "IPv6 routing conflict"
+in_desktop ip -6 rule show pref 5303 | grep -q 'lookup main' || fail "Removed a foreign routing rule"
+in_desktop ip -6 rule del pref 5303 lookup main
 start_desktop
 desk status | grep -q '"failure":null' || fail "Could not read the repaired state"
 echo "Verified WireGuard, private paths, certificate expiry, recovery and resolver configuration"
