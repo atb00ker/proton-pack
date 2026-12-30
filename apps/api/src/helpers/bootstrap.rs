@@ -70,6 +70,10 @@ impl ApiContext {
         };
         let provider = ProtonProvider::new(proton_api(&config)?, config.session_file(), relogin)?;
         let store = FileClientStore::new(config.clients_file());
+        let peer_signer = config
+            .server
+            .then(|| PeerSigner::load_or_create(&config.state_dir, &store).map(Arc::new))
+            .transpose()?;
         let vpn = Arc::new(VpnService::new(Arc::new(provider), Arc::new(store))?);
 
         let tunnel = match (driver, &config.tunnel) {
@@ -84,10 +88,6 @@ impl ApiContext {
             _ => None,
         };
 
-        let peer_signer = config
-            .server
-            .then(|| PeerSigner::load_or_create(&config.state_dir).map(Arc::new))
-            .transpose()?;
         let app = create_app(AppDependencies {
             config: config.clone(),
             vpn: vpn.clone(),

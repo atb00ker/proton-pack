@@ -64,7 +64,7 @@ The local Unix socket reports whether Proton is enabled and provides connection 
 
 There is no database. State is a few private files on one volume, listed with their protection in [server-data.md](server-data.md). The router keeps its key and token in its own configuration.
 
-A backup of the volume carries the Proton session, client tokens and the tunnel key, so it is protected like a password. Removal and restore are described in the [deployment guide](deployment-container.md#removing-a-client-and-restoring-state).
+A backup of the volume carries the Proton session, client token hashes, the tunnel key and the broker’s signing key. Protect the backup like a password and restore the signing key with the client registrations to preserve the identity pinned by devices. Removal and restore are described in the [deployment guide](deployment-container.md#removing-a-client-and-restoring-state).
 
 ## Interfaces
 
