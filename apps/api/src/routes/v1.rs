@@ -239,13 +239,40 @@ mod tests {
 
     use crate::helpers::auth::CHALLENGE;
     use crate::helpers::testing::{
-        ADMIN_TOKEN, KEY, app, app_with, call, send, signed_app, tunnel_app_with,
+        ADMIN_TOKEN, KEY, app, app_with, call, send, signed_app, tunnel_app, tunnel_app_with,
     };
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
     fn peer_uri(query: &str) -> String {
         format!("/v1/peer?nonce={NONCE}{query}")
+    }
+
+    #[tokio::test]
+    async fn every_v1_route_rejects_missing_or_wrong_token_types() {
+        let (app, _) = tunnel_app(true);
+        let client = register(app.clone()).await;
+        let peer = peer_uri("");
+        let registration = json!({"name": "second", "publicKey": KEY});
+        for (method, uri, wrong_token, body) in [
+            ("POST", "/v1/clients", client.as_str(), Some(registration)),
+            ("DELETE", "/v1/clients/router", client.as_str(), None),
+            ("GET", peer.as_str(), ADMIN_TOKEN, None),
+            ("GET", "/v1/countries", ADMIN_TOKEN, None),
+            ("GET", "/v1/status", ADMIN_TOKEN, None),
+            ("GET", "/v1/tunnel", client.as_str(), None),
+            (
+                "PUT",
+                "/v1/tunnel",
+                client.as_str(),
+                Some(json!({"country":"CH"})),
+            ),
+        ] {
+            for token in [None, Some(wrong_token)] {
+                let result = call(app.clone(), method, uri, token, body.clone()).await;
+                assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            }
+        }
     }
 
     #[tokio::test]

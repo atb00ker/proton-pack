@@ -146,6 +146,18 @@ jobs:
       - name: Build API
         run: cargo build --release --locked -p proton-pack-api
 
+      - name: Set up Go for the Proton fixture
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: apps/api/tests/proton-login/go.sum
+
+      - name: Verify interactive Proton sign-in against a stand-in
+        run: |
+          fixture="$RUNNER_TEMP/proton-login-fixture"
+          (cd apps/api/tests/proton-login && go build -mod=readonly -o "$fixture" .)
+          python3 apps/api/tests/proton-login/run.py target/release/server "$fixture" packages/proton/tests/signed-modulus.txt
+
       - name: Run Bruno smoke tests
         env:
           BRUNO_API_EXECUTABLE: target/release/server
