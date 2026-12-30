@@ -21,7 +21,7 @@ Unknown `PROTONPACK_*` or `PROTON_*` settings also stop startup. Docker and Kube
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `PROTONPACK_SERVER` | No | `true` | Serve the router API (`/v1/clients`, `/v1/peer`, `/v1/countries`, `/v1/status`) |
-| `STATE_DIR` | No | `/var/lib/proton-pack` | Writable directory for `session.json` and `clients.json` (mode `0600`); a volume in containers |
+| `STATE_DIR` | No | `/var/lib/proton-pack` | Writable volume for the [private state files](./server-data.md), including the broker’s `peer-signing.key` (mode `0600`) |
 | `PROTONPACK_ADMIN_TOKEN_FILE` | Yes | none | File holding the administrator token of at least 32 characters that registers and removes clients |
 | `REFRESH_MINUTES` | No | `15` | How often the server list is reloaded and certificates that expire within 30 days are renewed |
 | `PROTON_API_URL` | No | `https://vpn-api.proton.me` | Proton API base URL. Staging and production require HTTPS except at a literal loopback address |

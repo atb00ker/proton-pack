@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
 use proton_pack_contracts::{SignedPeerPayload, SignedPeerResponse};
-use proton_pack_core::{BoxError, DomainError, DomainResult};
+use proton_pack_core::{BoxError, ClientStore, DomainError, DomainResult};
 use proton_pack_state::write_private;
 
 use crate::config::{AppConfig, Env};
@@ -25,12 +25,10 @@ pub struct PeerSigner {
 }
 
 impl PeerSigner {
-    pub(crate) fn load_or_create(state_dir: &Path) -> DomainResult<Self> {
-        Self::open_identity(state_dir)
-            .map_err(|error| DomainError::internal("api.peer-signing.open.failed", error))
-    }
-
-    fn open_identity(state_dir: &Path) -> Result<Self, BoxError> {
+    pub(crate) fn load_or_create(
+        state_dir: &Path,
+        clients: &impl ClientStore,
+    ) -> Result<Self, BoxError> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -46,6 +44,9 @@ impl PeerSigner {
         match Self::read(&path) {
             Ok(signer) => Ok(signer),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !clients.load()?.is_empty() {
+                    return Err("api.peer-signing.restore.required: Restore peer-signing.key from the same backup as clients.json.".into());
+                }
                 let bytes = Self::random_identity()?;
                 write_private(&path, &bytes)?;
                 File::open(state_dir)?.sync_all()?;
@@ -130,23 +131,28 @@ pub fn print_key() -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proton_pack_core::Client;
+    use proton_pack_state::FileClientStore;
     use std::sync::Barrier;
 
     #[test]
     fn concurrent_startup_keeps_the_same_private_identity() {
         let path = std::env::temp_dir().join(format!("proton-pack-signing-{}", std::process::id()));
+        let clients = FileClientStore::new(path.join("clients.json"));
         let barrier = Barrier::new(2);
         let (first, second) = std::thread::scope(|scope| {
             let start = || {
                 barrier.wait();
-                PeerSigner::load_or_create(&path).expect("key").public_key()
+                PeerSigner::load_or_create(&path, &clients)
+                    .expect("key")
+                    .public_key()
             };
             let first = scope.spawn(start);
             let second = start();
             (first.join().expect("parallel startup"), second)
         });
         assert_eq!(first, second);
-        let persisted = PeerSigner::load_or_create(&path).expect("persisted key");
+        let persisted = PeerSigner::load_or_create(&path, &clients).expect("persisted key");
         assert_eq!(first, persisted.public_key());
         let key = path.join(FILE);
         let mode = fs::metadata(&key)
@@ -157,8 +163,31 @@ mod tests {
 
         // A broken identity needs recovery. Silently rotating it strands pinned routers.
         fs::write(&key, b"corrupt").expect("corrupt key");
-        assert!(PeerSigner::load_or_create(&path).is_err());
+        assert!(PeerSigner::load_or_create(&path, &clients).is_err());
         assert_eq!(fs::read(&key).expect("preserved file"), b"corrupt");
+        fs::remove_dir_all(path).expect("cleanup");
+    }
+
+    #[test]
+    fn restoring_registrations_requires_the_original_identity() {
+        let path = std::env::temp_dir().join(format!("proton-pack-restore-{}", std::process::id()));
+        let clients = FileClientStore::new(path.join("clients.json"));
+        let original = PeerSigner::load_or_create(&path, &clients).expect("first identity");
+        let client = Client::new("router", crate::helpers::testing::KEY, "fixture-token")
+            .expect("registration");
+        clients.save(&[client]).expect("save registration");
+        let key = path.join(FILE);
+        let backup = path.join("backup.key");
+        fs::rename(&key, &backup).expect("simulate incomplete restore");
+        let failure = PeerSigner::load_or_create(&path, &clients)
+            .err()
+            .expect("refuse restore");
+        assert!(failure.to_string().contains("Restore peer-signing.key"));
+        assert!(!key.exists());
+        assert_eq!(clients.load().expect("restore registrations").len(), 1);
+        fs::rename(backup, key).expect("restore original key");
+        let restored = PeerSigner::load_or_create(&path, &clients).expect("restored identity");
+        assert_eq!(restored.public_key(), original.public_key());
         fs::remove_dir_all(path).expect("cleanup");
     }
 
