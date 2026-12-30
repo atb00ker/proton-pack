@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `files/proton-pack` | `/usr/sbin/proton-pack` | Fetches a peer, writes it into `/etc/config/network`, watches handshakes, routes the chosen network |
 | `files/proton-pack.config` | `/etc/config/proton-pack` | Broker URL, token, network, country, rotation |
-| `files/proton-pack.init` | `/etc/init.d/proton-pack` | Runs `proton-pack apply`, then `proton-pack watch` under procd while enabled |
+| `files/proton-pack.init` | `/etc/init.d/proton-pack` | Installs startup protection and runs the routing watcher under procd while enabled |
 | `files/proton-pack.defaults` | `/etc/uci-defaults/90-proton-pack` | First install: interface `proton` with a new key and its own routing table, firewall zone `proton` |
 | `files/proton-pack.iface` | `/etc/hotplug.d/iface/99-proton-pack` | Refreshes routing when interfaces or their addresses change |
 
@@ -100,7 +100,10 @@ The local table uses private, shared, and link-local prefixes on static local in
 
 Disable Firewall4 software and hardware flow offloading before enabling Proton Pack routing. Offloaded connections can bypass the forward guard.
 
-With the DNS redirect the source network cannot resolve local names. `dns 0` leaves DNS to the router's resolver, which knows them but asks the internet provider's servers over the WAN. Other networks in the same firewall zone retain their own DNS and forwarding. Device changes refresh the Firewall4 includes.
+With the DNS redirect the source network cannot resolve local names. `dns 0` leaves DNS to the router's resolver, which knows them but asks the internet provider's servers over the WAN. Other networks in the same firewall zone retain their own DNS and forwarding. Device changes refresh the Firewall4 includes. For first-boot protection, set the source
+network's `device` in `/etc/config/network` to a stable device name. If netifd provides the
+name dynamically, subsequent boots can reuse the last successfully applied device. The
+watcher retries incomplete setup while waiting for netifd.
 
 The kill switch stays while the service is stopped. `enabled 0` followed by `/etc/init.d/proton-pack restart` removes these settings, and the source network uses the WAN again.
 

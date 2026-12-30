@@ -9,6 +9,7 @@ FAKE=$(mktemp -d)
 export FAKE
 export PROTONPACK_UCI_CONFIG_DIR="$FAKE/config"
 export PROTONPACK_RUN_DIR="$FAKE/run"
+export PROTONPACK_STATE_DIR="$FAKE/persistent"
 trap 'rm -rf -- "$FAKE"' EXIT
 failures=0
 
@@ -34,6 +35,7 @@ CONFIG
 network.proton=interface
 network.proton.private_key=private
 network.lan=interface
+network.lan.device=br-lan
 network.guest=interface
 CONFIG
 	cat >"$PROTONPACK_UCI_CONFIG_DIR/firewall" <<'CONFIG'
@@ -297,6 +299,30 @@ run apply
 case "$output" in *"No Proton Pack forward guard is installed"*"can use the WAN"*) ;;
 	*) fail "unguarded apply failure reason: $output" ;;
 esac
+
+# Startup protection is available before interface discovery; a later check
+# completes the pending configuration and loads the live includes.
+reset
+cp "$FAKE/interfaces.json" "$FAKE/interfaces-ready.json"
+printf '{"interface":[]}\n' > "$FAKE/interfaces.json"
+run boot-guard
+expect_eq "$code" 0 "guard installed before source is up"
+grep -q 'input iifname "br-lan".*dport 53 counter drop' "$FAKE/guard" || fail "startup DNS guard"
+grep -q 'forward iifname "br-lan" counter drop' "$FAKE/guard" || fail "startup forward guard"
+for file in fw4-devices.nft fw4-forward.nft fw4-dns4.nft fw4-dns6.nft; do
+	[ -f "$PROTONPACK_RUN_DIR/$file" ] || fail "missing startup include $file"
+done
+run check
+expect_eq "$code" 1 "pending check while the source is unavailable"
+[ -f "$PROTONPACK_RUN_DIR/apply-pending" ] || fail "source readiness was not queued for retry"
+mv "$FAKE/interfaces-ready.json" "$FAKE/interfaces.json"
+answer /v1/peer 200 "$(peer 'CH#1' CH 198.51.100.1)"
+run check
+expect_eq "$code" 0 "watcher applies policy when the source becomes available"
+[ ! -f "$PROTONPACK_RUN_DIR/apply-pending" ] || fail "completed apply is still pending"
+grep -q '^service firewall reload$' "$FAKE/log" || fail "retried apply did not reload firewall"
+grep -q 'define protonpack_source = "br-lan"' "$PROTONPACK_RUN_DIR/fw4-devices.nft" ||
+	fail "retried apply did not install active includes"
 
 # Only the chosen network's device is routed into the tunnel's table.
 reset

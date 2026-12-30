@@ -18,6 +18,7 @@ ROUTE_PROTOCOL=99
 DNS=10.2.0.1  # Proton's resolver, inside the tunnel
 CONFIG_DIR=${PROTONPACK_UCI_CONFIG_DIR:-/etc/config}
 RUN_DIR=${PROTONPACK_RUN_DIR:-/var/run/proton-pack}
+STATE_DIR=${PROTONPACK_STATE_DIR:-/etc/proton-pack}
 
 setting() { uci -q get "proton-pack.main.$1"; }
 remember() { uci -q -P /var/state set "proton-pack.main.$1=$2"; }
@@ -243,7 +244,7 @@ source_device() (
 	status=$(ubus call "network.interface.$name" status) || return 1
 	device=$(field "$status" '@.l3_device')
 	if ! valid_device "$device"; then
-		say "The network '$name' has no active routing device."
+		say "Waiting for source network '$name' to have an active routing device."
 		return 1
 	fi
 	printf '%s\n' "$device"
@@ -469,6 +470,7 @@ install_guard() (
 		cat <<'RULES'
 add table inet proton_pack_router
 add chain inet proton_pack_router forward { type filter hook forward priority -10; policy accept; }
+add chain inet proton_pack_router input { type filter hook input priority -10; policy accept; }
 RULES
 		if [ -n "$addresses" ] && [ -n "$uplinks" ]; then
 			guard_set broker_hosts ipv4_addr "$addresses"
@@ -477,6 +479,10 @@ RULES
 			printf 'add rule inet proton_pack_router forward iifname "%s" ip saddr @broker_hosts oifname @broker_uplinks udp dport 53 accept\n' "$broker_ingress"
 		fi
 		for ingress in $ingresses; do
+			if [ "$(setting dns)" != 0 ]; then
+				# IPv4 DNS redirected in prerouting takes the forward path.
+				printf 'add rule inet proton_pack_router input iifname "%s" meta l4proto { tcp, udp } th dport 53 counter drop\n' "$ingress"
+			fi
 			printf 'add rule inet proton_pack_router forward iifname "%s" oifname { "%s", "tailscale0" } accept\n' "$ingress" "$tunnel"
 			if [ "$ingress" = "$broker_ingress" ]; then
 				while read -r family device prefix _; do
@@ -561,6 +567,52 @@ routing_lock() {
 	flock "$@" 8
 }
 
+# Record the last working L3 device for sources whose device is resolved by
+# netifd. Write only when it changes so routine interface events do not wear flash.
+save_source_device() (
+	mkdir -p "$STATE_DIR" || return 1
+	previous="$STATE_DIR/source-device"
+	record="$1 $2"
+	[ "$(cat "$previous" 2>/dev/null)" != "$record" ] || return 0
+	temp=$(mktemp "$STATE_DIR/source.XXXXXXXX") || return 1
+	trap 'rm -f -- "$temp"' EXIT
+	printf '%s\n' "$record" > "$temp" && mv -f "$temp" "$previous"
+)
+
+boot_guard() (
+	[ "$(setting enabled)" = 1 ] || return 0
+	routing_lock -x || return 1
+	touch "$RUN_DIR/apply-pending" || return 1
+	source=$(source_network)
+	tunnel=$(iface)
+	valid_device "$tunnel" || return 1
+	configured=$(uci -q get "network.$source.device")
+	remembered=
+	if read -r old_source old_device 2>/dev/null < "$STATE_DIR/source-device" &&
+		[ "$old_source" = "$source" ]; then
+		remembered=$old_device
+	fi
+	devices=$(
+		for device in "$configured" "$remembered"; do
+			if valid_device "$device" && [ "$device" != "$tunnel" ] && [ "$device" != lo ]; then
+				printf '%s\n' "$device"
+			fi
+		done | sort -u
+	)
+	# Firewall4 may still reference the generated includes from the last apply.
+	# Stage inert files before its first load; the watcher restores the live
+	# includes once netifd can resolve the actual source and policy is installed.
+	for file in fw4-devices.nft fw4-forward.nft fw4-dns4.nft fw4-dns6.nft; do
+		[ -f "$RUN_DIR/$file" ] || write_fw4_include "$file" '# Pending Proton Pack startup' || return 1
+	done
+	if [ -z "$devices" ]; then
+		say "Waiting for a stable device for source network '$source'."
+		return 1
+	fi
+	devices=$({ guarded_devices; printf '%s\n' "$devices"; } | sort -u)
+	install_guard "$devices" "$tunnel" /dev/null '' '' ''
+)
+
 refresh_policy() (
 	[ "$(setting enabled)" = 1 ] || return 0
 	source=$(source_network)
@@ -603,6 +655,7 @@ refresh_policy() (
 		if [ -f "$RUN_DIR/firewall-reload-needed" ]; then
 			reload_firewall || return 1
 		fi
+		save_source_device "$source" "$ingress" || return 1
 		if [ "$guarded" != "$ingress" ]; then
 			install_guard "$ingress" "$tunnel" "$desired_routes" "$ingress" "$addresses" "$uplinks" || return 1
 		fi
@@ -766,6 +819,9 @@ handshake() {
 # stopped, rotate when due. A broker that cannot be reached leaves the current server in place.
 check() {
 	[ "$(setting enabled)" = 1 ] || return 0
+	if [ -f "$RUN_DIR/apply-pending" ]; then
+		apply || return 1
+	fi
 	country=$(setting country)
 	server=$(recall server)
 	now=$(date +%s)
@@ -955,13 +1011,18 @@ case "$1" in
 		uci commit proton-pack
 		;;
 	apply) apply ;;
+	boot-guard) boot_guard ;;
 	refresh-routing) refresh_routing ;;
 	check) check ;;
 	status) status ;;
 	watch)
 		while :; do
 			check
-			sleep "$INTERVAL"
+			if [ -f "$RUN_DIR/apply-pending" ]; then
+				sleep 5
+			else
+				sleep "$INTERVAL"
+			fi
 		done
 		;;
 	*)
