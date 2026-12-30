@@ -103,6 +103,16 @@ impl Catalog {
         self.pick_preferred(country, |name| Some(name) != avoid, true)
     }
 
+    pub(crate) fn pick_for_client(
+        &self,
+        country: Option<&str>,
+        avoid: Option<&str>,
+        recent: &std::collections::HashMap<String, i64>,
+    ) -> DomainResult<Peer> {
+        self.pick_preferred(country, |name| !recent.contains_key(name), false)
+            .or_else(|_| self.pick(country, avoid))
+    }
+
     pub(crate) fn pick_excluding(
         &self,
         country: Option<&str>,
