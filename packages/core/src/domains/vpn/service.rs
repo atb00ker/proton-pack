@@ -1,5 +1,6 @@
 //! Use cases of the router API: register clients, hand out peers, keep certificates fresh.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::domains::vpn::entities::{
@@ -10,6 +11,9 @@ use crate::shared::errors::{DomainError, DomainResult};
 
 /// Certificates are renewed when they expire within this many seconds (30 days).
 pub const CERTIFICATE_RENEWAL_SECONDS: i64 = 30 * 24 * 60 * 60;
+const CLIENT_AVOID_SECONDS: i64 = 15 * 60;
+
+type ClientAvoidHistory = HashMap<String, HashMap<String, i64>>;
 
 struct Snapshot {
     catalog: Catalog,
@@ -22,6 +26,7 @@ pub struct VpnService {
     store: Arc<dyn ClientStore>,
     clients: Mutex<Vec<Client>>,
     snapshot: RwLock<Option<Snapshot>>,
+    client_avoids: Mutex<ClientAvoidHistory>,
 }
 
 impl VpnService {
@@ -32,6 +37,7 @@ impl VpnService {
             store,
             clients: Mutex::new(clients),
             snapshot: RwLock::new(None),
+            client_avoids: Mutex::new(HashMap::new()),
         })
     }
 
@@ -59,11 +65,16 @@ impl VpnService {
     pub fn remove(&self, name: &str) -> DomainResult<()> {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         let mut updated = clients.clone();
+        let removed = clients
+            .iter()
+            .find(|client| client.name == name)
+            .ok_or_else(|| DomainError::not_found("Client", name))?;
         updated.retain(|client| client.name != name);
-        if updated.len() == clients.len() {
-            return Err(DomainError::not_found("Client", name));
-        }
         self.store.save(&updated)?;
+        self.client_avoids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&removed.token_hash);
         *clients = updated;
         Ok(())
     }
@@ -116,7 +127,30 @@ impl VpnService {
         if !self.has_snapshot(&session) {
             self.refresh(now).await?;
         }
-        let peer = self.read_snapshot(&session, |catalog| catalog.pick(country, avoid))?;
+        let peer = self.read_snapshot(&session, |catalog| {
+            let clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+            if !clients
+                .iter()
+                .any(|known| known.token_hash == current.token_hash)
+            {
+                return Err(DomainError::not_found("Client", &current.name));
+            }
+            let mut histories = self
+                .client_avoids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let history = histories.entry(current.token_hash.clone()).or_default();
+            history.retain(|_, seen| now.saturating_sub(*seen) < CLIENT_AVOID_SECONDS);
+            if let Some(server) = avoid
+                && catalog.servers.iter().any(|known| known.name == server)
+            {
+                history
+                    .entry(server.to_owned())
+                    .and_modify(|seen| *seen = now.max(*seen))
+                    .or_insert(now);
+            }
+            catalog.pick_for_client(country, avoid, history)
+        })?;
         let current = self.registered_client(client)?;
         self.verify_session(&session)?;
         let certificate_expires_at = current
@@ -493,6 +527,39 @@ mod tests {
             store.load().expect("load")[0].certificate_expires_at,
             Some(YEAR)
         );
+    }
+
+    #[tokio::test]
+    async fn remembers_two_failed_servers_for_one_client_and_then_expires_them() {
+        let (service, _, _) = setup(SessionState::Active);
+        let client = service.register("router", KEY, "token").expect("client");
+        let other = service
+            .register("other", OTHER_KEY, "different")
+            .expect("other client");
+        service.refresh(0).await.expect("refresh");
+        {
+            let mut snapshot = service.snapshot.write().expect("snapshot lock");
+            let servers = &mut snapshot.as_mut().expect("snapshot").catalog.servers;
+            for index in 2..=3 {
+                let mut server = servers[0].clone();
+                server.name = format!("CH#{index}");
+                server.score = f64::from(index);
+                servers.push(server);
+            }
+        }
+        for (requester, avoid, now, expected) in [
+            (&client, Some("CH#1"), 1, "CH#2"),
+            (&client, Some("CH#2"), 2, "CH#3"),
+            (&other, Some("CH#2"), 2, "CH#1"),
+            (&client, Some("CH#3"), 3, "CH#1"),
+            (&client, None, CLIENT_AVOID_SECONDS + 1, "CH#1"),
+        ] {
+            let peer = service
+                .peer(requester, Some("CH"), avoid, now)
+                .await
+                .expect("peer");
+            assert_eq!(peer.peer.server_name, expected);
+        }
     }
 
     #[tokio::test]
