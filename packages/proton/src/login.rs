@@ -1,8 +1,11 @@
 //! Password sign-in: `/auth/info`, `/auth` with SRP proofs, then `/auth/2fa` when the account
 //! has TOTP enabled.
 
+use std::path::Path;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
@@ -169,4 +172,62 @@ pub async fn revoke(api: &ProtonApi, session: &Session) -> Result<(), ProtonErro
         )
         .await?;
     Ok(())
+}
+
+/// Revokes a session, refreshing once if Proton rejects the access token.
+/// When logging out, persist the replacement tokens for a retry before revoking them.
+/// Passing no path cleans up a previous sign-in without changing the new session on disk.
+pub async fn end_session(
+    api: &ProtonApi,
+    session: &Session,
+    stored_at: Option<&Path>,
+) -> Result<bool, ProtonError> {
+    match revoke(api, session).await {
+        Ok(()) => return stored_at.map_or(Ok(true), |path| session.remove(path)),
+        Err(ProtonError::Unauthorized) => {}
+        Err(error) => return Err(error),
+    }
+    let renewed = match refresh(api, session).await {
+        Ok(renewed) => renewed,
+        Err(
+            ProtonError::Unauthorized
+            | ProtonError::Api {
+                status: 422,
+                code: 10013,
+                ..
+            },
+        ) => {
+            return stored_at.map_or(Ok(true), |path| session.remove_if_unchanged(path));
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(path) = stored_at else {
+        return revoke(api, &renewed).await.map(|()| true);
+    };
+    match renewed.save_if(path, Some(session)) {
+        Ok(true) => {
+            revoke(api, &renewed).await?;
+            renewed.remove(path)
+        }
+        Ok(false) => {
+            let current = Session::load(path)?;
+            if current
+                .as_ref()
+                .is_none_or(|current| current.uid != renewed.uid)
+            {
+                revoke(api, &renewed).await?;
+            }
+            Ok(current.is_none())
+        }
+        Err(save_error) => {
+            tracing::warn!(reason = %save_error, "proton.logout.refresh.save.failed");
+            // The refresh already spent the old token. Try to end the upstream session even
+            // when the new credentials could not be written for a later retry.
+            if let Err(error) = revoke(api, &renewed).await {
+                _ = renewed.save_if(path, Some(session));
+                return Err(error);
+            }
+            session.remove_if_unchanged(path)
+        }
+    }
 }
