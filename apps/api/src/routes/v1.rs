@@ -39,9 +39,11 @@ pub fn router(state: &AppState) -> OpenApiRouter<AppState> {
     request_body = RegisterClientRequest,
     security(("admin" = [])),
     responses(
+        (status = REQUEST_TIMEOUT, description = "The request exceeded its deadline", body = ErrorResponse),
         (status = CREATED, description = "Registered; the token is shown once", body = DetailsResponse<RegisteredClient>),
         (status = BAD_REQUEST, description = "Invalid name or key", body = ErrorResponse),
         (status = UNAUTHORIZED, description = "Missing or wrong administrator token", body = ErrorResponse),
+        (status = UNSUPPORTED_MEDIA_TYPE, description = "Expected a JSON request body", body = ErrorResponse),
         (status = PAYLOAD_TOO_LARGE, description = "Request body exceeds 4 KiB", body = ErrorResponse),
         (status = UNPROCESSABLE_ENTITY, description = "`CLIENT_EXISTS`", body = ErrorResponse)
     )
@@ -69,6 +71,7 @@ pub async fn register(
     params(("name" = String, Path, description = "Client name")),
     security(("admin" = [])),
     responses(
+        (status = REQUEST_TIMEOUT, description = "The request exceeded its deadline", body = ErrorResponse),
         (
             status = NO_CONTENT,
             description = "Local registration removed. Previously issued Proton certificates may remain valid.",
@@ -99,6 +102,7 @@ pub async fn remove(
     params(PeerQuery),
     security(("client" = [])),
     responses(
+        (status = REQUEST_TIMEOUT, description = "The request exceeded its deadline", body = ErrorResponse),
         (status = OK, description = "A peer signed by the broker for the supplied challenge", body = SignedPeerResponse),
         (status = BAD_REQUEST, description = "Malformed query string", body = ErrorResponse),
         (status = UNAUTHORIZED, description = "Missing or unknown client token", body = ErrorResponse),
@@ -168,6 +172,7 @@ pub async fn peer(
     tag = "peers",
     security(("client" = [])),
     responses(
+        (status = REQUEST_TIMEOUT, description = "The request exceeded its deadline", body = ErrorResponse),
         (status = OK, description = "Countries with usable servers", body = ListResponse<CountryResponse>),
         (status = UNAUTHORIZED, description = "Missing or unknown client token", body = ErrorResponse),
         (status = UNPROCESSABLE_ENTITY, description = "Session or server list unavailable", body = ErrorResponse)
@@ -197,6 +202,7 @@ pub async fn countries(
     tag = "peers",
     security(("client" = [])),
     responses(
+        (status = REQUEST_TIMEOUT, description = "The request exceeded its deadline", body = ErrorResponse),
         (status = OK, description = "Session, server list and certificate state", body = DetailsResponse<StatusResponse>),
         (status = UNAUTHORIZED, description = "Missing or unknown client token", body = ErrorResponse)
     )

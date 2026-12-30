@@ -5,7 +5,7 @@ use utoipa::ToSchema;
 
 /// `PUT /v1/tunnel` body.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TunnelCountryRequest {
     /// ISO 3166-1 alpha-2 country code; `null` for the best server anywhere.
     pub country: Option<String>,

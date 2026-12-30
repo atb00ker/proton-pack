@@ -27,6 +27,7 @@ pub fn router(state: &AppState) -> OpenApiRouter<AppState> {
     tag = "tunnel",
     security(("admin" = [])),
     responses(
+        (status = REQUEST_TIMEOUT, description = "The request exceeded its deadline", body = ErrorResponse),
         (status = OK, description = "Tunnel state, server and traffic", body = DetailsResponse<TunnelResponse>),
         (status = UNAUTHORIZED, description = "Missing or wrong administrator token", body = ErrorResponse)
     )
@@ -46,8 +47,11 @@ pub async fn show(
     request_body = TunnelCountryRequest,
     security(("admin" = [])),
     responses(
+        (status = REQUEST_TIMEOUT, description = "The request exceeded its deadline", body = ErrorResponse),
         (status = OK, description = "Switched; the new server is set", body = DetailsResponse<TunnelResponse>),
         (status = UNAUTHORIZED, description = "Missing or wrong administrator token", body = ErrorResponse),
+        (status = BAD_REQUEST, description = "Invalid request body", body = ErrorResponse),
+        (status = UNSUPPORTED_MEDIA_TYPE, description = "Expected a JSON request body", body = ErrorResponse),
         (status = PAYLOAD_TOO_LARGE, description = "Request body exceeds 4 KiB", body = ErrorResponse),
         (status = UNPROCESSABLE_ENTITY, description = "`UNKNOWN_COUNTRY`, `NO_SERVER_AVAILABLE`, `NOT_LOGGED_IN`, `SESSION_EXPIRED`, `PROTON_REFUSED` or `PROTON_UNREACHABLE`; the previous country stays", body = ErrorResponse)
     )
@@ -136,6 +140,26 @@ mod tests {
             }
             Ok(i64::MAX)
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_a_misspelled_country_field() {
+        let (app, _, _) = tunnel_app_with(true, Arc::new(FakeProvider(SessionState::Active)));
+        let result = call(
+            app,
+            "PUT",
+            "/v1/tunnel",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "contry": "DE" })),
+        )
+        .await;
+        assert_eq!(result.status, StatusCode::BAD_REQUEST);
+        assert!(
+            result.body["error"]
+                .as_str()
+                .expect("message")
+                .contains("contry")
+        );
     }
 
     #[tokio::test]

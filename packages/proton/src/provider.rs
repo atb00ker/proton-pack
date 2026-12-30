@@ -12,7 +12,8 @@ use proton_pack_core::{
 };
 use reqwest::Method;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
@@ -289,7 +290,39 @@ struct AccountVpn {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Logicals {
+    #[serde(deserialize_with = "read_logical_servers")]
     logical_servers: Vec<Logical>,
+}
+
+fn read_logical_servers<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<Logical>, D::Error> {
+    struct LogicalServers;
+
+    impl<'de> Visitor<'de> for LogicalServers {
+        type Value = Vec<Logical>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a list of Proton servers")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            let mut servers = Vec::new();
+            let mut skipped = 0;
+            while let Some(entry) = input.next_element::<&RawValue>()? {
+                match serde_json::from_str(entry.get()) {
+                    Ok(server) => servers.push(server),
+                    Err(_) => skipped += 1,
+                }
+            }
+            if skipped != 0 {
+                tracing::warn!(skipped, "proton.catalog.entries.invalid");
+            }
+            Ok(servers)
+        }
+    }
+
+    input.deserialize_seq(LogicalServers)
 }
 
 #[derive(Deserialize)]
@@ -738,6 +771,26 @@ mod tests {
             "next"
         );
         fixture_cleanup(&provider);
+    }
+
+    #[test]
+    fn ignores_an_invalid_entry_in_the_proton_catalog() {
+        let catalog: Logicals = serde_json::from_str(
+            r#"{"LogicalServers":[
+            {"Name":"CH#1","ExitCountry":"CH"},
+            {"Name":23,"ExitCountry":"DE"},
+            {"Name":"DE#1","ExitCountry":"DE"}
+        ]}"#,
+        )
+        .expect("valid entries");
+        assert_eq!(
+            catalog
+                .logical_servers
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            ["CH#1", "DE#1"]
+        );
     }
 
     #[tokio::test]

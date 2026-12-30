@@ -96,6 +96,12 @@ impl VpnService {
         let catalog = self.provider.catalog().await?;
         self.verify_session(&session)?;
         let count = catalog.servers.len();
+        if count == 0 {
+            return Err(DomainError::business_rule(
+                "Proton sent an empty server list. Try again later.",
+                "PROTON_UNREACHABLE",
+            ));
+        }
         *self
             .snapshot
             .write()
@@ -405,6 +411,7 @@ mod tests {
 
     struct FakeProvider {
         before_catalog: Mutex<Option<CatalogHook>>,
+        empty_catalog: AtomicBool,
         expires_at: AtomicI64,
         certificate_session: Mutex<Option<String>>,
         session: SessionState,
@@ -434,6 +441,12 @@ mod tests {
             let hook = self.before_catalog.lock().expect("lock").take();
             if let Some(hook) = hook {
                 hook();
+            }
+            if self.empty_catalog.load(Ordering::SeqCst) {
+                return Ok(Catalog {
+                    max_tier: 2,
+                    servers: Vec::new(),
+                });
             }
             Ok(Catalog {
                 max_tier: 2,
@@ -492,6 +505,7 @@ mod tests {
     fn setup(session: SessionState) -> (VpnService, Arc<FakeProvider>, Arc<MemoryStore>) {
         let provider = Arc::new(FakeProvider {
             before_catalog: Mutex::new(None),
+            empty_catalog: AtomicBool::new(false),
             expires_at: AtomicI64::new(YEAR),
             certificate_session: Mutex::new(None),
             session,
@@ -560,6 +574,18 @@ mod tests {
                 .expect("peer");
             assert_eq!(peer.peer.server_name, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn keeps_the_last_good_catalog_when_proton_sends_an_empty_list() {
+        let (service, provider, _) = setup(SessionState::Active);
+        assert_eq!(service.refresh(0).await.expect("populated list"), 1);
+        provider.empty_catalog.store(true, Ordering::SeqCst);
+        assert_eq!(
+            service.refresh(1).await.expect_err("empty list").code(),
+            "PROTON_UNREACHABLE"
+        );
+        assert_eq!(service.countries().expect("cached countries").len(), 1);
     }
 
     #[tokio::test]

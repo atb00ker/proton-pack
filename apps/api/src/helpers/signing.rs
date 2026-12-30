@@ -49,7 +49,6 @@ impl PeerSigner {
                 }
                 let bytes = Self::random_identity()?;
                 write_private(&path, &bytes)?;
-                File::open(state_dir)?.sync_all()?;
                 Ok(Self::from_bytes(&bytes))
             }
             Err(error) => Err(error.into()),
